@@ -1,0 +1,143 @@
+"""키·주소 설정을 읽고 키 종류를 판별합니다.
+
+키는 노드 위젯으로 받지 않습니다. 위젯 값은 워크플로우 JSON과 PNG 메타데이터에 저장되어
+이미지나 워크플로우를 공유할 때 함께 퍼지기 때문입니다.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from .errors import SeoulRouteError
+
+ENV_API_KEY = "SEOULROUTE_API_KEY"
+ENV_API_URL = "SEOULROUTE_API_URL"
+ENV_CONFIG_DIR = "SEOULROUTE_CONFIG_DIR"
+
+# 행사 키는 접두사 없는 32바이트 base64url(43자)이고, 일반 API 키는 sr_(옛 kh_) + 공개 ID 16자 + _ + 비밀 43자입니다.
+# SeoulRoute MCP의 판별(packages/mcp/src/config.ts)과 같게 둡니다.
+EVENT_KEY = re.compile(r"^[A-Za-z0-9_-]{43}$")
+GENERAL_KEY = re.compile(r"^(?:sr|kh)_[a-z0-9]{16}_[A-Za-z0-9_-]{43}$")
+
+DEFAULT_EVENT_GATEWAY = "https://gateway.seoulroute.ai"
+DEFAULT_MAX_IMAGE_MB = 10
+SERVER_MAX_IMAGE_MB = 20
+LOOPBACK = {"localhost", "127.0.0.1", "[::1]", "::1"}
+
+
+@dataclass(frozen=True)
+class Config:
+    api_key: str = field(repr=False)
+    api_origin: str
+    mode: str  # "event" 또는 "general"
+    max_image_bytes: int
+    extra_models: tuple[str, ...] = ()
+    config_dir: Path | None = None
+
+
+def key_mode(api_key: str) -> str | None:
+    if EVENT_KEY.fullmatch(api_key):
+        return "event"
+    if GENERAL_KEY.fullmatch(api_key):
+        return "general"
+    return None
+
+
+def parse_api_origin(raw: str) -> str | None:
+    """https 주소만 받고, 같은 컴퓨터 안의 루프백 주소에 한해 http를 받습니다."""
+    try:
+        parts = urlsplit(raw.strip())
+    except ValueError:
+        return None
+    if parts.username or parts.password or parts.query or parts.fragment:
+        return None
+    if parts.path not in ("", "/") or not parts.hostname:
+        return None
+    host = parts.hostname
+    netloc = parts.netloc.lower()
+    if parts.scheme == "https":
+        return f"https://{netloc}"
+    if parts.scheme == "http" and host in LOOPBACK:
+        return f"http://{netloc}"
+    return None
+
+
+def config_dir() -> Path | None:
+    override = os.environ.get(ENV_CONFIG_DIR)
+    if override:
+        return Path(override)
+    try:
+        import folder_paths  # ComfyUI 안에서만 있습니다
+
+        return Path(folder_paths.get_user_directory()) / "seoulroute"
+    except Exception:
+        return None
+
+
+def _read_file(directory: Path | None) -> dict:
+    if directory is None:
+        return {}
+    path = directory / "config.json"
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise SeoulRouteError("config_file_invalid") from exc
+    if not isinstance(data, dict):
+        raise SeoulRouteError("config_file_invalid")
+    return data
+
+
+def load_config(env: dict[str, str] | None = None) -> Config:
+    env = os.environ if env is None else env
+    directory = config_dir()
+    file_values = _read_file(directory)
+
+    api_key = (env.get(ENV_API_KEY) or str(file_values.get("api_key") or "")).strip()
+    if not api_key:
+        raise SeoulRouteError("config_api_key_missing")
+    mode = key_mode(api_key)
+    if mode is None:
+        raise SeoulRouteError("config_api_key_invalid")
+
+    raw_url = (env.get(ENV_API_URL) or str(file_values.get("api_url") or "")).strip()
+    if raw_url:
+        origin = parse_api_origin(raw_url)
+        if origin is None:
+            raise SeoulRouteError("config_api_url_invalid")
+    elif mode == "event":
+        origin = DEFAULT_EVENT_GATEWAY
+    else:
+        raise SeoulRouteError("config_api_url_missing")
+
+    max_mb = file_values.get("max_image_mb", DEFAULT_MAX_IMAGE_MB)
+    if not isinstance(max_mb, int) or not 1 <= max_mb <= SERVER_MAX_IMAGE_MB:
+        max_mb = DEFAULT_MAX_IMAGE_MB
+
+    extra = file_values.get("models") or []
+    extra_models = tuple(m for m in extra if isinstance(m, str) and re.fullmatch(r"[a-zA-Z0-9_.:/-]{1,128}", m))
+
+    return Config(
+        api_key=api_key,
+        api_origin=origin,
+        mode=mode,
+        max_image_bytes=max_mb * 1024 * 1024,
+        extra_models=extra_models,
+        config_dir=directory,
+    )
+
+
+def extra_models_from_file() -> tuple[str, ...]:
+    """노드 정의를 만들 때 모델 목록에 더할 값입니다. 키가 없어도 읽습니다."""
+    try:
+        values = _read_file(config_dir())
+    except SeoulRouteError:
+        return ()
+    extra = values.get("models") or []
+    return tuple(m for m in extra if isinstance(m, str) and re.fullmatch(r"[a-zA-Z0-9_.:/-]{1,128}", m))

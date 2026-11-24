@@ -1,0 +1,19 @@
+[project]
+name = "seoulroute"
+description = "SeoulRoute API nodes for ComfyUI: text-to-video, image-to-video and reference-to-video with a SeoulRoute API key."
+version = "0.1.0"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = []
+classifiers = ["Operating System :: OS Independent"]
+
+[project.urls]
+Repository = "https://github.com/modern-web-korea/seoulroute-comfyui"
+Documentation = "https://github.com/modern-web-korea/seoulroute-comfyui#readme"
+"Bug Tracker" = "https://github.com/modern-web-korea/seoulroute-comfyui/issues"
+
+[tool.comfy]
+PublisherId = "seoulroute"
+DisplayName = "SeoulRoute"
+Icon = ""
+requires-comfyui = ">=0.31.0"
