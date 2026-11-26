@@ -472,3 +472,94 @@ class ConfigTypeTest(unittest.TestCase):
     def test_catalog_wrong_types(self):
         validate("x", duration=5, resolution="720P", ratio=None, first_frame=0, references=0, image_bytes=[],
                  capability={"duration": 5, "image_input": "text", "resolutions": "720P"})
+
+
+class ReviewRound1bTest(ServerCase):
+    """Neon 지적(2026-11-26) 회귀 시험입니다."""
+
+    async def test_plain_429_is_retried_with_same_key(self):
+        self.server.create_replies = [(429, {"error": {"code": "rate_limited", "message": "x"}}), (202, None)]
+        accepted = await self.client.create(self.body, "comfyui:429")
+        self.assertEqual(accepted["id"], JOB)
+        self.assertEqual(len(self.server.requests), 2)
+
+    async def test_nearly_exhausted_is_not_retried(self):
+        self.server.create_replies = [(429, {"error": {"code": "event_budget_nearly_exhausted", "message": "x"}})]
+        with self.assertRaises(SeoulRouteError) as ctx:
+            await self.client.create(self.body, "comfyui:ne")
+        self.assertEqual(ctx.exception.code, "rate_limited")
+        self.assertEqual(len(self.server.requests), 1)
+
+    async def test_timeout_is_uncertain_then_retried(self):
+        calls = {"n": 0}
+        real = self.client._json
+
+        async def flaky(*a, **kw):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise SeoulRouteError("timeout")
+            return await real(*a, **kw)
+        self.client._json = flaky
+        accepted = await self.client.create(self.body, "comfyui:to")
+        self.assertEqual(accepted["id"], JOB)
+        self.assertEqual({r["headers"].get("idempotency-key") for r in self.server.requests}, {"comfyui:to"})
+
+    async def test_general_key_skips_model_catalog(self):
+        self.client.config = Config(api_key=GENERAL_KEY, api_origin=self.config.api_origin, mode="general",
+                                    max_image_bytes=1)
+        self.assertEqual(await self.client.video_models(), [])
+
+    async def test_download_redirect_and_404(self):
+        async def redirect(request):
+            raise web.HTTPFound("https://evil.example/")
+
+        async def missing(request):
+            return web.json_response({"error": {"code": "not_found", "message": "x"}}, status=404)
+        app = web.Application()
+        app.router.add_get("/v1/video/generations/{id}/content/{a}", redirect)
+        app.router.add_get("/v1/video/generations/{id}/content", missing)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        client = SeoulRouteClient(Config(api_key=EVENT_KEY, api_origin=f"http://127.0.0.1:{port}", mode="event",
+                                         max_image_bytes=1), self.session)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                with self.assertRaises(SeoulRouteError) as ctx:
+                    await client.download(JOB, ASSET, Path(tmp) / "a.mp4")
+                self.assertEqual(ctx.exception.code, "redirect_refused")
+                with self.assertRaises(SeoulRouteError) as ctx:
+                    await client.download(JOB, None, Path(tmp) / "b.mp4")
+                self.assertEqual(ctx.exception.code, "not_found")
+                self.assertEqual(ctx.exception.job_id, JOB)
+        finally:
+            await runner.cleanup()
+
+
+class RequestR2VTest(unittest.TestCase):
+    def test_reference_images_body_and_limits(self):
+        body = build_body("happyhorse-1.1-r2v", "p", duration=5, resolution="720P", ratio="16:9", seed=None,
+                          first_frame=None, references=["data:image/png;base64,AA", "data:image/png;base64,BB"])
+        self.assertEqual([m["type"] for m in body["metadata"]["input"]["media"]], ["reference_image"] * 2)
+        self.assertNotIn("seed", body["metadata"]["parameters"])
+        cap = {"image_input": {"mode": "reference_images", "min": 1, "max": 2, "max_bytes": 10}}
+        validate("m", duration=5, resolution="720P", ratio=None, first_frame=0, references=2, image_bytes=[5, 5], capability=cap)
+        with self.assertRaises(SeoulRouteError) as ctx:
+            validate("m", duration=5, resolution="720P", ratio=None, first_frame=0, references=3, image_bytes=[5] * 3, capability=cap)
+        self.assertEqual(ctx.exception.code, "too_many_images")
+        with self.assertRaises(SeoulRouteError) as ctx:
+            validate("m", duration=5, resolution="720P", ratio=None, first_frame=0, references=1, image_bytes=[50], capability=cap)
+        self.assertEqual(ctx.exception.code, "image_too_large")
+        with self.assertRaises(SeoulRouteError) as ctx:
+            validate("m", duration=5, resolution="720P", ratio=None, first_frame=1, references=1, image_bytes=[1, 1], capability=cap)
+        self.assertEqual(ctx.exception.code, "image_conflicting")
+
+
+class OriginTest(unittest.TestCase):
+    def test_userinfo_and_port(self):
+        self.assertIsNone(parse_api_origin("https://@example.com"))
+        self.assertIsNone(parse_api_origin("http://:@127.0.0.1"))
+        self.assertIsNone(parse_api_origin("https://example.com:99999"))
+        self.assertEqual(parse_api_origin("https://example.com:8443"), "https://example.com:8443")

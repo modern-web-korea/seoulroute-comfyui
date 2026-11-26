@@ -54,7 +54,11 @@ def parse_api_origin(raw: str) -> str | None:
         parts = urlsplit(raw.strip())
     except ValueError:
         return None
-    if parts.username or parts.password or parts.query or parts.fragment:
+    if "@" in parts.netloc or parts.query or parts.fragment:
+        return None
+    try:
+        parts.port  # 잘못된 포트면 ValueError
+    except ValueError:
         return None
     if parts.path not in ("", "/") or not parts.hostname:
         return None
@@ -133,7 +137,7 @@ def load_config(env: dict[str, str] | None = None) -> Config:
         raise SeoulRouteError("config_api_url_missing")
 
     max_mb = file_values.get("max_image_mb", DEFAULT_MAX_IMAGE_MB)
-    if not isinstance(max_mb, int) or not 1 <= max_mb <= SERVER_MAX_IMAGE_MB:
+    if isinstance(max_mb, bool) or not isinstance(max_mb, int) or not 1 <= max_mb <= SERVER_MAX_IMAGE_MB:
         max_mb = DEFAULT_MAX_IMAGE_MB
 
     extra_models = valid_models(file_values.get("models"))

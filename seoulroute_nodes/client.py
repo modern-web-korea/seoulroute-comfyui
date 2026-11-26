@@ -361,7 +361,7 @@ class SeoulRouteClient:
     async def event_usage(self) -> dict:
         status, reply = await self._json("GET", "/v1/event/usage", TIMEOUT_REQUEST)
         if status != 200:
-            raise map_error(status, reply, scope="job")
+            raise map_error(status, reply)
         if not isinstance(reply, dict):
             raise SeoulRouteError("unexpected_response", status=status)
         return reply

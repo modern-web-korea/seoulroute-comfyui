@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
 from pathlib import Path
@@ -110,13 +111,13 @@ class SeoulRouteVideoGenerate(IO.ComfyNode):
         config = load_config()
         hooks = _hooks(cls.hidden.unique_id if cls.hidden else None)
 
-        # 변환 전에 장수부터 봅니다. 큰 배치를 PNG로 만든 뒤 거절하지 않게 하려는 것입니다.
+        # 변환 전에 장수와 프롬프트부터 봅니다. 큰 배치를 PNG로 만든 뒤 거절하지 않게 하려는 것입니다.
+        if not prompt.strip():
+            raise SeoulRouteError("prompt_required")
         if _batch_size(first_frame) > 1:
             raise SeoulRouteError("first_frame_batch")
         if _batch_size(reference_images) > MAX_REFERENCES:
             raise SeoulRouteError("too_many_images", detail=f"max: {MAX_REFERENCES}")
-        first_png = [encode_png(img, config.max_image_bytes) for img in tensor_to_pils(first_frame)]
-        ref_png = [encode_png(img, config.max_image_bytes) for img in tensor_to_pils(reference_images)]
         ratio_value = None if ratio == "auto" else ratio
 
         async with aiohttp.ClientSession() as session:
@@ -127,7 +128,19 @@ class SeoulRouteVideoGenerate(IO.ComfyNode):
                     if m.get("id") == model:
                         capability = m
             except SeoulRouteError:
-                capability = None  # 조건을 못 받으면 서버 검사에 맡깁니다
+                # 조건을 못 받으면 서버 검사에 맡깁니다. 서버는 접수할 때 판본 조건을 다시 검사합니다
+                capability = None
+            max_bytes = config.max_image_bytes
+            rule = capability.get("image_input") if isinstance(capability, dict) else None
+            if isinstance(rule, dict) and isinstance(rule.get("max_bytes"), int) and not isinstance(rule["max_bytes"], bool):
+                max_bytes = min(max_bytes, rule["max_bytes"])
+
+            def encode_all(images) -> list[bytes]:
+                return [encode_png(img, max_bytes) for img in tensor_to_pils(images)]
+
+            # PNG 최적화는 오래 걸릴 수 있어 이벤트 루프 밖에서 합니다
+            first_png = await asyncio.to_thread(encode_all, first_frame)
+            ref_png = await asyncio.to_thread(encode_all, reference_images)
             if first_png and (model.endswith("-i2v") or (capability is not None and capability.get("ratios") is None)):
                 ratio_value = None  # 첫 장면 이미지의 비율을 따르는 모델입니다
             validate(model, duration=duration, resolution=resolution, ratio=ratio_value,

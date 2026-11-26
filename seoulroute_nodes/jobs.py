@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import time
+from datetime import datetime
 from pathlib import Path
 
 LOG_NAME = "jobs.jsonl"
@@ -27,7 +28,7 @@ def record(directory: Path | None, event: str, **fields: object) -> None:
         return
     try:
         directory.mkdir(parents=True, exist_ok=True)
-        line = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "t": int(time.time()), "event": event, **fields}
+        line = {"ts": datetime.now().astimezone().isoformat(timespec="seconds"), "t": int(time.time()), "event": event, **fields}
         with (directory / LOG_NAME).open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(line, ensure_ascii=False) + "\n")
     except OSError:
