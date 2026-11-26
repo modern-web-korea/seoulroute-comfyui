@@ -30,8 +30,11 @@ DOWNLOAD_LIMIT = 2 * 1024 * 1024 * 1024
 TIMEOUT_REQUEST = 30
 TIMEOUT_CREATE = 120
 TIMEOUT_DOWNLOAD = 15 * 60
+DOWNLOAD_IDLE = 60  # 본문이 이 시간 동안 한 바이트도 오지 않으면 멈춥니다
 CREATE_ATTEMPTS = 4
 RETRY_BACKOFF = (2, 5, 10)
+RETRY_AFTER_MAX = 30
+POLL_FAILURES_MAX = 6  # 상태 조회가 연달아 이만큼 실패하면 마지막 오류를 알립니다
 USER_AGENT = "seoulroute-comfyui/0.1.0"
 
 STATUSES = {"queued", "running", "succeeded", "failed", "cancelled"}
@@ -41,9 +44,11 @@ JOB_ERRORS = {"media_failed", "outcome_unknown", "upstream_rejected", "storage_f
 # 거절 안내(seoulroute 블록)에서 보여 줄 수 있는 값입니다(contracts event-video.ts UpstreamRejectionNotice).
 REJECTIONS = {"content_policy", "invalid_request", "unsupported_parameter", "other"}
 NEXT_ACTIONS = {"change_prompt", "check_settings", "contact_operator"}
-FIELD = re.compile(r"^[A-Za-z0-9_.\[\]-]{1,64}$")
+# field는 요청 필드 경로(예: metadata.parameters.duration)만 보여 줍니다. 키 길이(43자 이상)는 받지 않습니다.
+FIELD = re.compile(r"^[a-z][a-z0-9_]*(?:\.[a-z0-9_]+|\[[0-9]{1,2}\])*$")
+FIELD_MAX = 40
 
-# 서버 오류 코드 → 노드 문구 코드
+# 서버 오류 코드 → 노드 문구 코드. 계약(public-api.json, event-video.ts)에 있는 코드만 둡니다.
 _CODE_MAP = {
     "unauthenticated": "unauthenticated",
     "event_key_inactive": "unauthenticated",
@@ -67,7 +72,14 @@ _CODE_MAP = {
     "event_budget_nearly_exhausted": "rate_limited",
     "media_upstream_rejected": "media_upstream_rejected",
     "media_intake_paused": "media_intake_paused",
+    "limit_exceeded": "limit_exceeded",
+    "event_limit_exceeded": "limit_exceeded",
+    "event_budget_exceeded": "limit_exceeded",
+    "event_capacity_exceeded": "limit_exceeded",
+    "insufficient_balance": "limit_exceeded",
 }
+KNOWN_CODES = frozenset(_CODE_MAP) | {"media_unavailable", "metering_unavailable", "upstream_capacity_wall",
+                                      "configuration_pending", "media_kind_unavailable", "outcome_unknown"}
 
 # 5xx이지만 서버가 접수하지 않았다고 밝힌 코드입니다. 이것 말고는 5xx를 '접수 불확실'로 봅니다.
 NOT_ACCEPTED_5XX = {"media_intake_paused", "media_upstream_rejected"}
@@ -79,10 +91,14 @@ def _never() -> bool:
     return False
 
 
+def _str(value: Any) -> str | None:
+    return value if isinstance(value, str) else None
+
+
 def _error_code(body: Any) -> str | None:
     if isinstance(body, dict) and isinstance(body.get("error"), dict):
-        code = body["error"].get("code")
-        if isinstance(code, str) and re.fullmatch(r"[a-z0-9_]{1,64}", code):
+        code = _str(body["error"].get("code"))
+        if code and re.fullmatch(r"[a-z0-9_]{1,64}", code):
             return code
     return None
 
@@ -92,13 +108,13 @@ def _rejection_detail(body: Any) -> str | None:
     if not isinstance(notice, dict):
         return None
     parts = []
-    if notice.get("rejection") in REJECTIONS:
-        parts.append(f"rejection: {notice['rejection']}")
-    field = notice.get("field")
-    if isinstance(field, str) and FIELD.fullmatch(field):
+    rejection, field, action = _str(notice.get("rejection")), _str(notice.get("field")), _str(notice.get("next_action"))
+    if rejection in REJECTIONS:
+        parts.append(f"rejection: {rejection}")
+    if field and len(field) <= FIELD_MAX and FIELD.fullmatch(field):
         parts.append(f"field: {field}")
-    if notice.get("next_action") in NEXT_ACTIONS:
-        parts.append(f"next_action: {notice['next_action']}")
+    if action in NEXT_ACTIONS:
+        parts.append(f"next_action: {action}")
     return ", ".join(parts) or None
 
 
@@ -131,12 +147,23 @@ def map_error(status: int, body: Any, *, scope: str = "create", job_id: str | No
     detail = _rejection_detail(body) if code == "media_upstream_rejected" else None
     err = SeoulRouteError(mapped, status=status, job_id=job_id, detail=detail)
     err.server_code = code
+    # 계약에 있는 코드로 확정된 거절인지 표시합니다. 모르는 코드는 확정 거절로 보지 않습니다.
+    err.known = code in KNOWN_CODES
     return err
 
 
 def _uncertain(status: int, body: Any) -> bool:
     """접수 결과를 알 수 없는 응답인지 봅니다. 5xx는 서버가 접수하지 않았다고 밝힌 코드가 아니면 불확실합니다."""
     return status >= 500 and _error_code(body) not in NOT_ACCEPTED_5XX
+
+
+def _retry_after(headers) -> float | None:
+    raw = headers.get("retry-after") if headers is not None else None
+    try:
+        value = float(raw) if raw is not None else None
+    except ValueError:
+        return None
+    return min(max(value, 0.0), RETRY_AFTER_MAX) if value is not None else None
 
 
 async def interruptible_sleep(seconds: float, interrupted: Interrupted) -> None:
@@ -176,7 +203,7 @@ class SeoulRouteClient:
         return headers
 
     async def _json(self, method: str, path: str, timeout: float, *, body: Any = None,
-                    headers: dict[str, str] | None = None) -> tuple[int, Any]:
+                    headers: dict[str, str] | None = None) -> tuple[int, Any, float | None]:
         data = None
         hdrs = self._headers(headers)
         if body is not None:
@@ -193,7 +220,7 @@ class SeoulRouteClient:
                     parsed = json.loads(raw) if raw else None
                 except ValueError:
                     parsed = None
-                return resp.status, parsed
+                return resp.status, parsed, _retry_after(resp.headers)
         except SeoulRouteError:
             raise
         except asyncio.TimeoutError as exc:
@@ -202,37 +229,50 @@ class SeoulRouteClient:
             raise SeoulRouteError("network_error") from exc
 
     async def create(self, body: dict, idempotency_key: str, *, interrupted: Interrupted = _never,
+                     previously_uncertain: bool = False,
                      on_retry: Callable[[int, str], None] | None = None) -> dict:
-        """접수합니다. 불확실한 결과는 같은 키·같은 본문으로만 다시 보내고, 새 작업을 만들지 않습니다."""
-        uncertain = False
-        last_error: SeoulRouteError | None = None
+        """접수합니다. 불확실한 결과는 같은 키·같은 본문으로만 다시 보내고, 새 작업을 만들지 않습니다.
 
-        def give_up() -> SeoulRouteError:
+        previously_uncertain은 앞 실행에서 같은 키의 접수 결과를 모른 채 끝났다는 뜻입니다.
+        """
+        uncertain = previously_uncertain
+        last_error: SeoulRouteError | None = None
+        wait_hint: float | None = None
+
+        def give_up(final: SeoulRouteError | None = None) -> SeoulRouteError:
+            # 앞 시도가 접수됐을 수 있으면, 뒤에 받은 오류가 확정 오류여도 '접수 불확실'로 알립니다.
+            # 그래야 다시 실행할 때 같은 키로 보내 두 번째 유료 작업을 만들지 않습니다.
             if uncertain:
-                return SeoulRouteError("create_uncertain", detail=f"idempotency_key: {idempotency_key}")
-            return last_error or SeoulRouteError("server_error")
+                last = f", last: {final.code}" if final is not None else ""
+                return SeoulRouteError("create_uncertain", detail=f"idempotency_key: {idempotency_key}{last}")
+            return final or last_error or SeoulRouteError("server_error")
 
         for attempt in range(CREATE_ATTEMPTS):
             if attempt:
-                wait = 2 if last_error is not None and last_error.code == "conflict" else \
-                    RETRY_BACKOFF[min(attempt - 1, len(RETRY_BACKOFF) - 1)]
+                if wait_hint is not None:
+                    wait = wait_hint
+                elif last_error is not None and last_error.code == "conflict":
+                    wait = 2
+                else:
+                    wait = RETRY_BACKOFF[min(attempt - 1, len(RETRY_BACKOFF) - 1)]
                 if on_retry:
                     on_retry(attempt, last_error.code if last_error else "")
                 try:
                     await interruptible_sleep(wait, interrupted)
                 except SeoulRouteError:
-                    # 앞 시도가 접수됐을 수 있다면 '중단'이 아니라 '접수 불확실'로 알립니다
                     raise give_up() if uncertain else SeoulRouteError("interrupted")
             if interrupted():
                 raise give_up() if uncertain else SeoulRouteError("interrupted")
+            wait_hint = None
             try:
-                status, reply = await self._json("POST", "/v1/video/generations", TIMEOUT_CREATE,
-                                                 body=body, headers={"idempotency-key": idempotency_key})
+                status, reply, retry_after = await self._json(
+                    "POST", "/v1/video/generations", TIMEOUT_CREATE, body=body,
+                    headers={"idempotency-key": idempotency_key})
             except SeoulRouteError as err:
                 if err.code in ("timeout", "network_error"):
                     uncertain, last_error = True, err
                     continue
-                raise
+                raise give_up(err)
             if status in (200, 202):
                 if isinstance(reply, dict) and isinstance(reply.get("id"), str) and JOB_ID.fullmatch(reply["id"]):
                     return reply
@@ -243,27 +283,30 @@ class SeoulRouteClient:
                 # 같은 키의 앞 요청이 아직 판정 중일 수 있으므로 접수 여부를 모르는 상태로 봅니다
                 uncertain, last_error = True, err
                 continue
-            if status == 429 and getattr(err, "server_code", None) in (None, "rate_limited"):
-                last_error = err
+            if status == 429 and err.server_code in (None, "rate_limited"):
+                last_error, wait_hint = err, retry_after
                 continue
             if _uncertain(status, reply):
                 uncertain, last_error = True, err
                 continue
-            raise err
+            raise give_up(err)
         raise give_up()
 
-    async def get(self, job_id: str) -> dict:
+    async def get(self, job_id: str, *, timeout: float = TIMEOUT_REQUEST) -> dict:
         if not JOB_ID.fullmatch(job_id):
             raise SeoulRouteError("invalid_job_id")
-        status, reply = await self._json("GET", f"/v1/video/generations/{job_id}", TIMEOUT_REQUEST)
+        status, reply, _ = await self._json("GET", f"/v1/video/generations/{job_id}", timeout)
         if status != 200:
             raise map_error(status, reply, scope="job", job_id=job_id)
         task = reply.get("task") if isinstance(reply, dict) else None
-        if not isinstance(task, dict) or task.get("status") not in STATUSES:
+        if not isinstance(task, dict) or _str(task.get("status")) not in STATUSES:
             raise SeoulRouteError("unexpected_response", status=status, job_id=job_id)
         error = task.get("error")
-        code = error.get("code") if isinstance(error, dict) else None
+        code = _str(error.get("code")) if isinstance(error, dict) else None
         task["error_code"] = code if code in JOB_ERRORS else ("unknown" if error else None)
+        results = task.get("results")
+        task["asset_ids"] = [r["id"] for r in results if isinstance(r, dict) and isinstance(r.get("id"), str)
+                             and ASSET_ID.fullmatch(r["id"])] if isinstance(results, list) else []
         return task
 
     async def wait(self, job_id: str, *, timeout: float, interrupted: Interrupted = _never,
@@ -271,18 +314,24 @@ class SeoulRouteClient:
         """끝날 때까지 폴링합니다. 처음 세 번은 5초, 그 뒤는 10초 간격이며 마감 시각을 넘기지 않습니다."""
         started = time.monotonic()
         deadline = started + timeout
-        polls = 0
+        polls = failures = 0
         transient = {"network_error", "timeout", "server_error", "media_unavailable", "rate_limited", "unexpected_response"}
         status = "queued"
         while True:
+            if interrupted():
+                raise SeoulRouteError("interrupted", job_id=job_id)
+            left = deadline - time.monotonic()
             try:
-                task = await self.get(job_id)
+                task = await self.get(job_id, timeout=max(1.0, min(TIMEOUT_REQUEST, left)))
+                failures = 0
                 status = task["status"]
                 if status in FINISHED:
                     return task
             except SeoulRouteError as err:
-                if err.code not in transient:
+                failures += 1
+                if err.code not in transient or failures >= POLL_FAILURES_MAX:
                     raise SeoulRouteError(err.code, status=err.status, job_id=job_id) from err
+                status = f"retrying ({err.code})"
             now = time.monotonic()
             if on_tick:
                 on_tick(status, now - started)
@@ -296,10 +345,10 @@ class SeoulRouteClient:
 
     async def download(self, job_id: str, asset_id: str | None, dest: Path, *,
                        interrupted: Interrupted = _never) -> int:
-        """결과를 dest 파일로 받습니다. 메모리에 모으지 않습니다."""
+        """결과를 dest 파일로 받습니다. 메모리에 모으지 않고 dest.part에 쓴 뒤 옮깁니다."""
         if not JOB_ID.fullmatch(job_id):
             raise SeoulRouteError("invalid_job_id")
-        if asset_id is not None and not ASSET_ID.fullmatch(asset_id):
+        if asset_id is not None and not (isinstance(asset_id, str) and ASSET_ID.fullmatch(asset_id)):
             raise SeoulRouteError("unexpected_response", job_id=job_id)
         path = f"/v1/video/generations/{job_id}/content" + (f"/{asset_id}" if asset_id else "")
         part = dest.with_name(dest.name + ".part")
@@ -322,13 +371,25 @@ class SeoulRouteClient:
                 expected = resp.content_length
                 if expected is not None and expected > DOWNLOAD_LIMIT:
                     raise SeoulRouteError("download_too_large", job_id=job_id)
-                encoded = bool(resp.headers.get("content-encoding", "identity").lower() not in ("", "identity"))
+                encoded = resp.headers.get("content-encoding", "identity").lower() not in ("", "identity")
                 size = 0
+                idle = 0.0
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 with open(part, "wb") as fh:
-                    async for chunk in resp.content.iter_chunked(1024 * 1024):
+                    while True:
                         if interrupted():
                             raise SeoulRouteError("interrupted", job_id=job_id)
+                        try:
+                            # 본문이 멈춰도 1초마다 중단 여부를 확인합니다
+                            chunk = await asyncio.wait_for(resp.content.readany(), 1.0)
+                        except asyncio.TimeoutError:
+                            idle += 1.0
+                            if idle >= DOWNLOAD_IDLE:
+                                raise SeoulRouteError("timeout", job_id=job_id)
+                            continue
+                        if not chunk:
+                            break
+                        idle = 0.0
                         size += len(chunk)
                         if size > DOWNLOAD_LIMIT:
                             raise SeoulRouteError("download_too_large", job_id=job_id)
@@ -343,14 +404,20 @@ class SeoulRouteClient:
             raise SeoulRouteError("timeout", job_id=job_id) from exc
         except aiohttp.ClientError as exc:
             raise SeoulRouteError("network_error", job_id=job_id) from exc
+        except OSError as exc:
+            # 디스크 공간 부족 같은 로컬 오류에도 이어 받을 job_id를 남깁니다
+            raise SeoulRouteError("download_failed", job_id=job_id) from exc
         finally:
-            part.unlink(missing_ok=True)
+            try:
+                part.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     async def video_models(self) -> list[dict]:
         """행사 키의 모델 조건(GET /v1/video/models)입니다. 일반 키에는 없는 경로라 빈 목록을 돌려줍니다."""
         if self.config.mode != "event":
             return []
-        status, reply = await self._json("GET", "/v1/video/models", TIMEOUT_REQUEST)
+        status, reply, _ = await self._json("GET", "/v1/video/models", TIMEOUT_REQUEST)
         if status != 200:
             raise map_error(status, reply)
         data = reply.get("data") if isinstance(reply, dict) else None
@@ -359,7 +426,7 @@ class SeoulRouteClient:
         return [m for m in data if isinstance(m, dict) and isinstance(m.get("id"), str)]
 
     async def event_usage(self) -> dict:
-        status, reply = await self._json("GET", "/v1/event/usage", TIMEOUT_REQUEST)
+        status, reply, _ = await self._json("GET", "/v1/event/usage", TIMEOUT_REQUEST)
         if status != 200:
             raise map_error(status, reply)
         if not isinstance(reply, dict):

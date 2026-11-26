@@ -57,8 +57,10 @@ def parse_api_origin(raw: str) -> str | None:
     if "@" in parts.netloc or parts.query or parts.fragment:
         return None
     try:
-        parts.port  # 잘못된 포트면 ValueError
+        port = parts.port  # 잘못된 포트면 ValueError
     except ValueError:
+        return None
+    if port == 0 or parts.netloc.endswith(":") or not re.fullmatch(r"[A-Za-z0-9.\-\[\]:]+", parts.netloc):
         return None
     if parts.path not in ("", "/") or not parts.hostname:
         return None
@@ -81,8 +83,9 @@ def valid_models(value: object) -> tuple[str, ...]:
     return tuple(m for m in value if isinstance(m, str) and MODEL_ID.fullmatch(m))
 
 
-def config_dir() -> Path | None:
-    override = os.environ.get(ENV_CONFIG_DIR)
+def config_dir(env: dict[str, str] | None = None) -> Path | None:
+    env = os.environ if env is None else env
+    override = env.get(ENV_CONFIG_DIR) or os.environ.get(ENV_CONFIG_DIR)
     if override:
         return Path(override)
     try:
@@ -110,23 +113,25 @@ def _read_file(directory: Path | None) -> dict:
 
 def load_config(env: dict[str, str] | None = None) -> Config:
     env = os.environ if env is None else env
-    directory = config_dir()
+    directory = config_dir(env)
+    env_key = (env.get(ENV_API_KEY) or "").strip()
+    env_url = (env.get(ENV_API_URL) or "").strip()
     try:
         file_values = _read_file(directory)
     except SeoulRouteError:
         # 환경 변수에 키가 있으면 깨진 설정 파일 때문에 막지 않습니다
-        if not (env.get(ENV_API_KEY) or "").strip():
+        if not env_key:
             raise
         file_values = {}
 
-    api_key = (env.get(ENV_API_KEY) or str(file_values.get("api_key") or "")).strip()
+    api_key = env_key or str(file_values.get("api_key") or "").strip()
     if not api_key:
         raise SeoulRouteError("config_api_key_missing")
     mode = key_mode(api_key)
     if mode is None:
         raise SeoulRouteError("config_api_key_invalid")
 
-    raw_url = (env.get(ENV_API_URL) or str(file_values.get("api_url") or "")).strip()
+    raw_url = env_url or str(file_values.get("api_url") or "").strip()
     if raw_url:
         origin = parse_api_origin(raw_url)
         if origin is None:

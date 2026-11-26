@@ -279,9 +279,6 @@ class ImageTest(unittest.TestCase):
         self.assertTrue(to_data_uri(png).startswith("data:image/png;base64,"))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class ReviewRegressionTest(ServerCase):
     """교차 검증(2026-11-26) 지적의 회귀 시험입니다."""
@@ -356,7 +353,9 @@ class ReviewRegressionTest(ServerCase):
 
     async def test_unknown_status_and_error_code_are_not_shown(self):
         async def weird(request):
-            return web.json_response({"task": {"id": JOB, "status": "succeeded", "results": [],
+            if request.query.get("v") == "1":
+                return web.json_response({"task": {"id": JOB, "status": ["x"], "results": {}}})
+            return web.json_response({"task": {"id": JOB, "status": "succeeded", "results": {"a": 1},
                                                "error": {"code": EVENT_KEY}}})
         app = web.Application()
         app.router.add_get("/v1/video/generations/{id}", weird)
@@ -370,19 +369,28 @@ class ReviewRegressionTest(ServerCase):
         try:
             task = await client.get(JOB)
             self.assertEqual(task["error_code"], "unknown")
+            self.assertEqual(task["asset_ids"], [])
+            client._url = lambda path: f"http://127.0.0.1:{port}{path}?v=1"
+            with self.assertRaises(SeoulRouteError) as ctx:
+                await client.get(JOB)
+            self.assertEqual(ctx.exception.code, "unexpected_response")
+            self.assertEqual(ctx.exception.job_id, JOB)
         finally:
             await runner.cleanup()
 
     async def test_wait_respects_deadline(self):
-        self.server.statuses = ["running"]
-        slept = []
+        import time as _t
+        client_mod.interruptible_sleep = self._sleep  # 실제 대기로 시험합니다
 
-        async def record_sleep(seconds, interrupted):
-            slept.append(seconds)
-        client_mod.interruptible_sleep = record_sleep
-        with self.assertRaises(SeoulRouteError):
-            await self.client.wait(JOB, timeout=0.5)
-        self.assertTrue(all(s <= 0.5 for s in slept))
+        async def slow_get(job_id, *, timeout):
+            await asyncio.sleep(0.3)
+            return {"status": "running"}
+        self.client.get = slow_get
+        started = _t.monotonic()
+        with self.assertRaises(SeoulRouteError) as ctx:
+            await self.client.wait(JOB, timeout=1.0)
+        self.assertEqual(ctx.exception.code, "wait_timeout")
+        self.assertLess(_t.monotonic() - started, 2.5)
 
     async def test_download_rejects_non_video(self):
         async def html(request):
@@ -422,12 +430,14 @@ class FlowTest(ServerCase):
         return await generate(self.client, self.body, log_dir=self.log, timeout=60,
                               dest=self.log / "out.mp4", hooks=Hooks(**kw))
 
-    async def test_success_closes_the_entry(self):
-        from seoulroute_nodes import jobs
+    async def test_rerun_after_success_redownloads_without_post(self):
         result = await self._run()
         self.assertEqual(result.job_id, JOB)
         self.assertFalse(result.resumed)
-        self.assertIsNone(jobs.find_open(self.log, jobs.body_hash(self.body)))
+        self.server.statuses = ["succeeded"]
+        again = await self._run()
+        self.assertTrue(again.resumed)
+        self.assertEqual(len(self.server.requests), 1)  # 캐시가 비어도 새 유료 작업을 만들지 않음
 
     async def test_rerun_after_wait_stop_resumes_without_post(self):
         self.server.statuses = ["running"]
@@ -563,3 +573,282 @@ class OriginTest(unittest.TestCase):
         self.assertIsNone(parse_api_origin("http://:@127.0.0.1"))
         self.assertIsNone(parse_api_origin("https://example.com:99999"))
         self.assertEqual(parse_api_origin("https://example.com:8443"), "https://example.com:8443")
+
+
+class ReviewRound2Test(ServerCase):
+    """2라운드 지적(2026-11-26) 회귀 시험입니다."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.log = Path(self.tmp.name)
+
+    async def asyncTearDown(self):
+        self.tmp.cleanup()
+        await super().asyncTearDown()
+
+    async def _run(self, client=None):
+        from seoulroute_nodes.flow import Hooks, generate
+        return await generate(client or self.client, self.body, log_dir=self.log, timeout=60,
+                              dest=self.log / "out.mp4", hooks=Hooks())
+
+    async def test_definite_error_after_uncertain_keeps_the_key(self):
+        self.server.create_replies = [(503, None), (402, {"error": {"code": "limit_exceeded", "message": "x"}})]
+        with self.assertRaises(SeoulRouteError) as ctx:
+            await self._run()
+        self.assertEqual(ctx.exception.code, "create_uncertain")
+        self.assertIn("limit_exceeded", str(ctx.exception))
+        self.server.create_replies = [(202, None)]
+        result = await self._run()
+        self.assertTrue(result.resumed)
+        self.assertEqual(len({r["headers"].get("idempotency-key") for r in self.server.requests}), 1)
+
+    async def test_accepted_job_resumes_after_24h(self):
+        from seoulroute_nodes import jobs
+        self.server.statuses = ["running"]
+        from seoulroute_nodes.flow import Hooks, generate
+        with self.assertRaises(SeoulRouteError):
+            await generate(self.client, self.body, log_dir=self.log, timeout=0, dest=self.log / "o.mp4", hooks=Hooks())
+        lines = (self.log / "jobs.jsonl").read_text().splitlines()
+        digest = json.loads(lines[0])["body_hash"]
+        self.assertIsNotNone(jobs.find_open(self.log, digest, now=time_now() + 3 * 24 * 3600))
+        self.assertIsNone(jobs.find_open(self.log, digest, now=time_now() + 8 * 24 * 3600))
+
+    async def test_other_origin_does_not_resume(self):
+        self.server.create_replies = [(503, None)] * 4
+        with self.assertRaises(SeoulRouteError):
+            await self._run()
+        other = SeoulRouteClient(Config(api_key="B" * 43, api_origin=self.config.api_origin, mode="event",
+                                        max_image_bytes=1), self.session)
+        self.server.create_replies = [(202, None)]
+        result = await self._run(other)
+        self.assertFalse(result.resumed)
+
+
+
+
+class ReviewRound2bTest(ServerCase):
+    """2라운드 Codex·Grok·Neon 지적(2026-11-26) 회귀 시험입니다."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.log = Path(self.tmp.name)
+
+    async def asyncTearDown(self):
+        self.tmp.cleanup()
+        await super().asyncTearDown()
+
+    async def _run(self, **kw):
+        from seoulroute_nodes.flow import Hooks, generate
+        return await generate(self.client, self.body, log_dir=kw.pop("log", self.log), timeout=kw.pop("timeout", 60),
+                              dest=self.log / "out.mp4", hooks=Hooks(**kw))
+
+    async def test_unwritable_log_blocks_post(self):
+        from seoulroute_nodes import jobs
+        real = jobs.record
+        jobs.record = lambda *a, **k: False
+        try:
+            with self.assertRaises(SeoulRouteError) as ctx:
+                await self._run()
+        finally:
+            jobs.record = real
+        self.assertEqual(ctx.exception.code, "job_log_unwritable")
+        self.assertEqual(len(self.server.requests), 0)
+
+    async def test_401_after_lost_reply_keeps_key(self):
+        self.server.create_replies = [(500, None), (401, {"error": {"code": "unauthenticated", "message": "x"}})]
+        with self.assertRaises(SeoulRouteError) as ctx:
+            await self._run()
+        self.assertEqual(ctx.exception.code, "create_uncertain")
+        self.server.create_replies = [(202, None)]
+        await self._run()
+        self.assertEqual(len({r["headers"].get("idempotency-key") for r in self.server.requests}), 1)
+
+    async def test_resumed_key_stays_uncertain_on_definite_error(self):
+        self.server.create_replies = [(503, None)] * 4
+        with self.assertRaises(SeoulRouteError):
+            await self._run()
+        self.server.create_replies = [(402, {"error": {"code": "limit_exceeded", "message": "x"}})]
+        with self.assertRaises(SeoulRouteError) as ctx:
+            await self._run()
+        self.assertEqual(ctx.exception.code, "create_uncertain")
+        self.server.create_replies = [(202, None)]
+        await self._run()
+        self.assertEqual(len({r["headers"].get("idempotency-key") for r in self.server.requests}), 1)
+
+    async def test_unknown_code_does_not_close_record(self):
+        self.server.create_replies = [(402, {"error": {"code": "brand_new_code", "message": "x"}})]
+        with self.assertRaises(SeoulRouteError):
+            await self._run()
+        self.server.create_replies = [(202, None)]
+        result = await self._run()
+        self.assertTrue(result.resumed)
+
+    async def test_job_forbidden_keeps_accepted_record(self):
+        self.server.statuses = ["running"]
+        with self.assertRaises(SeoulRouteError):
+            await self._run(timeout=0)
+        real = self.client.get
+
+        async def forbidden(job_id, **kw):
+            raise SeoulRouteError("job_forbidden", job_id=job_id)
+        self.client.get = forbidden
+        with self.assertRaises(SeoulRouteError):
+            await self._run()
+        self.client.get = real
+        self.server.statuses = ["succeeded"]
+        result = await self._run()
+        self.assertTrue(result.resumed)
+        self.assertEqual(len(self.server.requests), 1)
+
+    async def test_retry_after_is_used(self):
+        waits = []
+
+        async def record_sleep(seconds, interrupted):
+            waits.append(seconds)
+
+        async def limited(request):
+            self.server.requests.append({"headers": request.headers.copy(), "body": await request.text()})
+            if len(self.server.requests) == 1:
+                return web.json_response({"error": {"code": "rate_limited", "message": "x"}}, status=429,
+                                         headers={"retry-after": "7"})
+            return web.json_response({"id": JOB, "task_id": JOB, "status": "queued", "model": "m"}, status=202)
+        app = web.Application()
+        app.router.add_post("/v1/video/generations", limited)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        client = SeoulRouteClient(Config(api_key=EVENT_KEY, api_origin=f"http://127.0.0.1:{port}", mode="event",
+                                         max_image_bytes=1), self.session)
+        client_mod.interruptible_sleep = record_sleep
+        try:
+            await client.create(self.body, "comfyui:ra")
+        finally:
+            await runner.cleanup()
+        self.assertEqual(waits, [7.0])
+
+    async def test_field_that_is_a_key_is_hidden(self):
+        for leaked in (EVENT_KEY.lower(), GENERAL_KEY, "a" * 43):
+            self.server.requests.clear()
+            self.server.create_replies = [(502, {"error": {"code": "media_upstream_rejected", "message": "x"},
+                                                 "seoulroute": {"rejection": "other", "field": leaked,
+                                                                "next_action": "contact_operator"}})]
+            with self.assertRaises(SeoulRouteError) as ctx:
+                await self.client.create(self.body, "comfyui:f")
+            self.assertNotIn(leaked, str(ctx.exception))
+        self.server.create_replies = [(502, {"error": {"code": "media_upstream_rejected", "message": "x"},
+                                             "seoulroute": {"rejection": "invalid_request",
+                                                            "field": "metadata.parameters.duration",
+                                                            "next_action": "check_settings"}})]
+        with self.assertRaises(SeoulRouteError) as ctx:
+            await self.client.create(self.body, "comfyui:f2")
+        self.assertIn("metadata.parameters.duration", str(ctx.exception))
+
+    async def test_job_status_branches(self):
+        from seoulroute_nodes.flow import Hooks, wait_and_download
+        cases = [({"status": "failed", "error_code": "outcome_unknown"}, "job_outcome_unknown"),
+                 ({"status": "failed", "error_code": "media_failed"}, "job_failed"),
+                 ({"status": "cancelled"}, "job_cancelled"),
+                 ({"status": "succeeded", "asset_ids": [], "content": None}, "no_result")]
+        for task, code in cases:
+            async def fake_wait(job_id, **kw):
+                return task
+            self.client.wait = fake_wait
+            with self.assertRaises(SeoulRouteError) as ctx:
+                await wait_and_download(self.client, JOB, timeout=1, dest=self.log / "x.mp4", hooks=Hooks())
+            self.assertEqual(ctx.exception.code, code)
+            self.assertEqual(ctx.exception.job_id, JOB)
+
+    async def test_download_disk_error_keeps_job_id(self):
+        blocked = self.log / "file"
+        blocked.write_text("x")
+        with self.assertRaises(SeoulRouteError) as ctx:
+            await self.client.download(JOB, ASSET, blocked / "sub" / "x.mp4")
+        self.assertEqual(ctx.exception.code, "download_failed")
+        self.assertEqual(ctx.exception.job_id, JOB)
+
+    async def test_poll_failures_surface_last_error(self):
+        async def broken(job_id, **kw):
+            raise SeoulRouteError("unexpected_response")
+        self.client.get = broken
+        with self.assertRaises(SeoulRouteError) as ctx:
+            await self.client.wait(JOB, timeout=600)
+        self.assertEqual(ctx.exception.code, "unexpected_response")
+        self.assertEqual(ctx.exception.job_id, JOB)
+
+
+class JobsLogTest(unittest.TestCase):
+    def test_broken_lines_and_windows(self):
+        from seoulroute_nodes import jobs
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            jobs.record(d, "submitting", idempotency_key="k1", body_hash="h")
+            with (d / "jobs.jsonl").open("a") as fh:
+                fh.write("{not json\n")
+            now = json.loads((d / "jobs.jsonl").read_text().splitlines()[0])["t"]
+            self.assertEqual(jobs.find_open(d, "h", now=now)["idempotency_key"], "k1")
+            self.assertIsNone(jobs.find_open(d, "h", now=now + 25 * 3600))
+            jobs.record(d, "accepted", idempotency_key="k1", body_hash="h", job_id=JOB)
+            self.assertEqual(jobs.find_open(d, "h", now=now + 25 * 3600)["job_id"], JOB)
+            jobs.record(d, "failed", idempotency_key="k1", body_hash="h", job_id=JOB)
+            self.assertIsNone(jobs.find_open(d, "h"))
+
+    def test_lock_is_exclusive(self):
+        from seoulroute_nodes import jobs
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            with jobs.locked(d):
+                with self.assertRaises(TimeoutError):
+                    with jobs.locked(d, timeout=0.2):
+                        pass
+            with jobs.locked(d, timeout=0.2):
+                pass
+
+
+class OutputTest(unittest.TestCase):
+    def test_encode_png_shrinks(self):
+        import numpy as np
+        from seoulroute_nodes.images import encode_png, tensor_to_pils
+        img = tensor_to_pils(np.random.rand(1, 600, 600, 3).astype("float32"))[0]
+        big = encode_png(img, 10 * 1024 * 1024)
+        small = encode_png(img, len(big) // 3)
+        self.assertLessEqual(len(small), len(big) // 3)
+        with self.assertRaises(SeoulRouteError):
+            encode_png(img, 100)
+
+    def test_describe_model_filters_values(self):
+        from seoulroute_nodes import request
+        from seoulroute_nodes.display import describe_model, describe_usage
+        self.assertIsNone(request._strings("720P"))
+        self.assertEqual(request._strings(["720P", EVENT_KEY + EVENT_KEY, 3]), ["720P"])
+        line = describe_model({"id": "m", "duration": {"min": True, "max": 5}, "resolutions": "720P",
+                               "ratios": ["16:9", "<script>"], "image_input": {"mode": ["x"], "max_bytes": True}})
+        self.assertIn("None~5s", line)
+        self.assertNotIn("7/2/0", line)
+        self.assertNotIn("<script>", line)
+        self.assertEqual(describe_usage({"limit": "100", "usage_remaining": EVENT_KEY, "usage_pending": True,
+                                         "usage_updated_at": "2026-11-26T12:00:00+09:00"}),
+                         ["limit: 100", "usage_updated_at: 2026-11-26T12:00:00+09:00"])
+
+    def test_origin_edge_cases(self):
+        self.assertIsNone(parse_api_origin("https://example.com:"))
+        self.assertIsNone(parse_api_origin("https://example.com:0"))
+        self.assertIsNone(parse_api_origin("https://exa mple.com"))
+
+    def test_blank_env_does_not_hide_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "config.json").write_text(json.dumps({"api_key": EVENT_KEY}))
+            cfg = load_config({"SEOULROUTE_API_KEY": "  ", "SEOULROUTE_CONFIG_DIR": tmp})
+            self.assertEqual(cfg.mode, "event")
+
+
+def time_now():
+    import time
+    return time.time()
+
+
+if __name__ == "__main__":
+    unittest.main()

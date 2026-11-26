@@ -14,6 +14,7 @@ from comfy_api.latest import ComfyExtension, InputImpl, IO
 
 from .client import JOB_ID, SeoulRouteClient
 from .config import extra_models_from_file, load_config
+from .display import describe_model, describe_usage
 from .errors import SeoulRouteError
 from .flow import Hooks, generate, wait_and_download
 from .images import encode_png, tensor_to_pils, to_data_uri
@@ -130,19 +131,16 @@ class SeoulRouteVideoGenerate(IO.ComfyNode):
             except SeoulRouteError:
                 # 조건을 못 받으면 서버 검사에 맡깁니다. 서버는 접수할 때 판본 조건을 다시 검사합니다
                 capability = None
-            max_bytes = config.max_image_bytes
-            rule = capability.get("image_input") if isinstance(capability, dict) else None
-            if isinstance(rule, dict) and isinstance(rule.get("max_bytes"), int) and not isinstance(rule["max_bytes"], bool):
-                max_bytes = min(max_bytes, rule["max_bytes"])
-
+            # 본문은 노드 입력과 설정만으로 정해집니다. 모델 조건 조회가 성공했는지에 따라 본문이 바뀌면
+            # 다시 실행할 때 앞 접수를 찾지 못하기 때문입니다. 모델 조건은 아래 검사에만 씁니다.
             def encode_all(images) -> list[bytes]:
-                return [encode_png(img, max_bytes) for img in tensor_to_pils(images)]
+                return [encode_png(img, config.max_image_bytes) for img in tensor_to_pils(images)]
 
             # PNG 최적화는 오래 걸릴 수 있어 이벤트 루프 밖에서 합니다
             first_png = await asyncio.to_thread(encode_all, first_frame)
             ref_png = await asyncio.to_thread(encode_all, reference_images)
-            if first_png and (model.endswith("-i2v") or (capability is not None and capability.get("ratios") is None)):
-                ratio_value = None  # 첫 장면 이미지의 비율을 따르는 모델입니다
+            if first_png:
+                ratio_value = None  # 첫 장면 이미지의 비율을 따릅니다
             validate(model, duration=duration, resolution=resolution, ratio=ratio_value,
                      first_frame=len(first_png), references=len(ref_png),
                      image_bytes=[len(b) for b in first_png + ref_png], capability=capability)
@@ -192,21 +190,6 @@ class SeoulRouteVideoFetch(IO.ComfyNode):
         return IO.NodeOutput(InputImpl.VideoFromFile(str(dest)), info)
 
 
-def describe_model(m: dict) -> str:
-    dur = m.get("duration") if isinstance(m.get("duration"), dict) else {}
-    res = "/".join(str(r) for r in (m.get("resolutions") or []) if isinstance(r, str))
-    ratios = "/".join(str(r) for r in (m.get("ratios") or []) if isinstance(r, str)) or "-"
-    line = f"model {m['id']}: {dur.get('min')}~{dur.get('max')}s, {res}, ratios {ratios}"
-    rule = m.get("image_input")
-    if isinstance(rule, dict):
-        mb = rule.get("max_bytes")
-        size = f", <= {mb // (1024 * 1024)}MB" if isinstance(mb, int) else ""
-        line += f", images {rule.get('mode')} {rule.get('min')}~{rule.get('max')}{size}"
-    else:
-        line += ", text only"
-    return line
-
-
 class SeoulRouteAccount(IO.ComfyNode):
     @classmethod
     def define_schema(cls) -> IO.Schema:
@@ -231,14 +214,11 @@ class SeoulRouteAccount(IO.ComfyNode):
         async with aiohttp.ClientSession() as session:
             client = SeoulRouteClient(config, session)
             if config.mode == "event":
-                usage = await client.event_usage()
-                for k in ("limit", "usage_remaining", "usage_pending", "usage_updated_at"):
-                    if isinstance(usage.get(k), (str, int, float)):
-                        lines.append(f"{k}: {usage[k]}")
+                lines.extend(describe_usage(await client.event_usage()))
                 lines.extend(describe_model(m) for m in await client.video_models())
             else:
                 lines.append(text("usage_general_key"))
-        out = "\n".join(lines)
+        out = "\n".join(lines).replace(config.api_key, "<redacted>")
         return IO.NodeOutput(out, ui={"text": (out,)})
 
 

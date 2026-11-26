@@ -137,6 +137,14 @@ MESSAGES: dict[str, tuple[str, str]] = {
         "결과 파일을 끝까지 받지 못했습니다. Fetch 노드로 다시 받아 주세요.",
         "The result file was not fully downloaded. Fetch it again with the Fetch node.",
     ),
+    "download_failed": (
+        "결과 파일을 저장하지 못했습니다(디스크 공간·권한 확인). 작업은 끝났으니 입력을 바꾸지 않고 다시 실행하거나 Fetch 노드로 다시 받아 주세요.",
+        "The result file could not be saved (check disk space and permissions). The job is finished; run again without changing the inputs or fetch it with the Fetch node.",
+    ),
+    "job_log_unwritable": (
+        "작업 기록 파일(ComfyUI/user/seoulroute/jobs.jsonl)에 쓰지 못해 접수하지 않았습니다. 기록이 없으면 연결이 끊겼을 때 같은 작업을 이어 받을 수 없기 때문입니다. 폴더 권한과 디스크 공간을 확인해 주세요.",
+        "Not submitted because the job log (ComfyUI/user/seoulroute/jobs.jsonl) could not be written. Without it the node cannot resume the same job after a dropped connection. Check folder permissions and disk space.",
+    ),
     "download_too_large": (
         "결과 파일이 너무 커서 받지 않았습니다.",
         "The result file is too large to download.",

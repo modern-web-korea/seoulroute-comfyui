@@ -7,7 +7,22 @@ from __future__ import annotations
 
 from typing import Any
 
+import re
+
 from .errors import SeoulRouteError
+
+_SAFE = re.compile(r"^[A-Za-z0-9_.:*x/-]{1,32}$")
+
+
+def _int(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _strings(value: Any) -> list[str] | None:
+    """서버 목록 가운데 안전한 문자열만 남깁니다. 목록이 아니면 None입니다."""
+    if not isinstance(value, list):
+        return None
+    return [v for v in value if isinstance(v, str) and _SAFE.fullmatch(v)]
 
 # 기본 목록은 공개 API의 input+parameters 형식으로 지금 접수할 수 있는 모델입니다.
 # r2v는 공개 API에서 닫혀 있어 열린 뒤 config.json의 models로 더합니다. 판매 범위는 가격표 확정 뒤 다시 맞춥니다.
@@ -55,37 +70,37 @@ def validate(model: str, *, duration: int, resolution: str, ratio: str | None,
         capability = {}
     rng = capability.get("duration")
     rng = rng if isinstance(rng, dict) else {}
-    lo, hi = rng.get("min"), rng.get("max")
-    if isinstance(lo, int) and isinstance(hi, int) and not lo <= duration <= hi:
+    lo, hi = _int(rng.get("min")), _int(rng.get("max"))
+    if lo is not None and hi is not None and not lo <= duration <= hi:
         raise SeoulRouteError("invalid_media_input", detail=f"duration: {lo}~{hi}")
-    resolutions = capability.get("resolutions")
-    if isinstance(resolutions, list) and resolutions and resolution not in resolutions:
-        raise SeoulRouteError("invalid_media_input", detail=f"resolution: {', '.join(map(str, resolutions))}")
-    ratios = capability.get("ratios")
-    if ratio and isinstance(ratios, list) and ratios and ratio not in ratios:
-        raise SeoulRouteError("invalid_media_input", detail=f"ratio: {', '.join(map(str, ratios))}")
+    resolutions = _strings(capability.get("resolutions"))
+    if resolutions and resolution not in resolutions:
+        raise SeoulRouteError("invalid_media_input", detail=f"resolution: {', '.join(resolutions)}")
+    ratios = _strings(capability.get("ratios"))
+    if ratio and ratios and ratio not in ratios:
+        raise SeoulRouteError("invalid_media_input", detail=f"ratio: {', '.join(ratios)}")
 
     rule = capability.get("image_input")
     if not isinstance(rule, dict):
         if images:
             raise SeoulRouteError("model_mismatch")
         return
-    mode = rule.get("mode")
+    mode = rule.get("mode") if isinstance(rule.get("mode"), str) else None
     allowed = {
         "text": {"text"},
         "first_frame": {"first_frame"},
         "reference_images": {"reference_images"},
         "frames_or_references": {"first_frame", "reference_images"},
     }.get(mode, {kind})
-    if kind not in allowed and not (kind == "text" and rule.get("min", 0) == 0):
+    lo, hi = _int(rule.get("min")), _int(rule.get("max"))
+    if kind not in allowed and not (kind == "text" and (lo or 0) == 0):
         raise SeoulRouteError("model_mismatch")
-    lo, hi = rule.get("min"), rule.get("max")
-    if isinstance(hi, int) and images > hi:
+    if hi is not None and images > hi:
         raise SeoulRouteError("too_many_images", detail=f"max: {hi}")
-    if isinstance(lo, int) and images < lo:
+    if lo is not None and images < lo:
         raise SeoulRouteError("model_mismatch")
-    max_bytes = rule.get("max_bytes")
-    if isinstance(max_bytes, int) and any(b > max_bytes for b in image_bytes):
+    max_bytes = _int(rule.get("max_bytes"))
+    if max_bytes is not None and max_bytes > 0 and any(b > max_bytes for b in image_bytes):
         raise SeoulRouteError("image_too_large")
 
 
