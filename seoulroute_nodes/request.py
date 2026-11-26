@@ -9,10 +9,11 @@ from typing import Any
 
 from .errors import SeoulRouteError
 
-# 판매 확정 모델의 기본 목록입니다. 다른 모델은 config.json의 models에 더합니다.
-BUILTIN_MODELS = ("happyhorse-1.1-t2v", "happyhorse-1.1-i2v", "happyhorse-1.1-r2v")
-RESOLUTIONS = ("720P", "1080P")
-RATIOS = ("auto", "16:9", "9:16", "1:1", "4:3", "3:4", "21:9")
+# 기본 목록은 공개 API의 input+parameters 형식으로 지금 접수할 수 있는 모델입니다.
+# r2v는 공개 API에서 닫혀 있어 열린 뒤 config.json의 models로 더합니다. 판매 범위는 가격표 확정 뒤 다시 맞춥니다.
+BUILTIN_MODELS = ("happyhorse-1.1-t2v", "happyhorse-1.1-i2v", "wan3.0-video")
+RESOLUTIONS = ("480P", "720P", "1080P")
+RATIOS = ("auto", "16:9", "9:16", "1:1", "4:3", "3:4", "4:5", "5:4", "21:9", "9:21")
 MAX_PROMPT = 8000
 
 
@@ -50,7 +51,10 @@ def validate(model: str, *, duration: int, resolution: str, ratio: str | None,
             raise SeoulRouteError("too_many_images")
         return
 
-    rng = capability.get("duration") or {}
+    if not isinstance(capability, dict):
+        capability = {}
+    rng = capability.get("duration")
+    rng = rng if isinstance(rng, dict) else {}
     lo, hi = rng.get("min"), rng.get("max")
     if isinstance(lo, int) and isinstance(hi, int) and not lo <= duration <= hi:
         raise SeoulRouteError("invalid_media_input", detail=f"duration: {lo}~{hi}")
@@ -62,7 +66,7 @@ def validate(model: str, *, duration: int, resolution: str, ratio: str | None,
         raise SeoulRouteError("invalid_media_input", detail=f"ratio: {', '.join(map(str, ratios))}")
 
     rule = capability.get("image_input")
-    if rule is None:
+    if not isinstance(rule, dict):
         if images:
             raise SeoulRouteError("model_mismatch")
         return

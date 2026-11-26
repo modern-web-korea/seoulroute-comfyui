@@ -78,7 +78,7 @@ class FakeServer:
         return web.json_response({"limit": "10000", "usage_remaining": "9000"})
 
 
-class ClientTest(unittest.IsolatedAsyncioTestCase):
+class ServerCase(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self._sleep = client_mod.interruptible_sleep
         client_mod.interruptible_sleep = _fast_sleep
@@ -100,6 +100,7 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         await self.session.close()
         await self.runner.cleanup()
 
+class ClientTest(ServerCase):
     async def test_create_retries_with_same_key_and_body(self):
         self.server.create_replies = [(500, {"error": {"code": "server_error", "message": "x"}}), (202, None)]
         accepted = await self.client.create(self.body, "comfyui:k1")
@@ -152,8 +153,12 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
     async def test_wait_and_download(self):
         task = await self.client.wait(JOB, timeout=60)
         self.assertEqual(task["status"], "succeeded")
-        data = await self.client.download(JOB, task["results"][0]["id"])
-        self.assertEqual(data, MP4)
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "out.mp4"
+            size = await self.client.download(JOB, task["results"][0]["id"], dest)
+            self.assertEqual(size, len(MP4))
+            self.assertEqual(dest.read_bytes(), MP4)
+            self.assertFalse((Path(tmp) / "out.mp4.part").exists())
 
     async def test_wait_timeout_keeps_job_id(self):
         self.server.statuses = ["running"]
@@ -162,11 +167,12 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ctx.exception.code, "wait_timeout")
         self.assertIn(JOB, str(ctx.exception))
 
-    async def test_interrupt_stops_waiting(self):
+    async def test_interrupt_stops_waiting_and_keeps_job_id(self):
         self.server.statuses = ["running"]
         with self.assertRaises(SeoulRouteError) as ctx:
             await self.client.wait(JOB, timeout=600, interrupted=lambda: True)
         self.assertEqual(ctx.exception.code, "interrupted")
+        self.assertEqual(ctx.exception.job_id, JOB)
 
     async def test_models_and_usage(self):
         models = await self.client.video_models()
@@ -218,6 +224,13 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(cfg.mode, "general")
         self.assertEqual(cfg.extra_models, ("wan-x",))
 
+    def test_broken_file_does_not_block_env_key(self):
+        Path(self.tmp.name, "config.json").write_text("{broken")
+        self.assertEqual(load_config({"SEOULROUTE_API_KEY": EVENT_KEY}).mode, "event")
+        with self.assertRaises(SeoulRouteError) as ctx:
+            load_config({})
+        self.assertEqual(ctx.exception.code, "config_file_invalid")
+
     def test_env_overrides_file(self):
         Path(self.tmp.name, "config.json").write_text(json.dumps({"api_key": GENERAL_KEY}))
         cfg = load_config({"SEOULROUTE_API_KEY": EVENT_KEY})
@@ -268,3 +281,194 @@ class ImageTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReviewRegressionTest(ServerCase):
+    """교차 검증(2026-11-26) 지적의 회귀 시험입니다."""
+
+    async def test_split_json_body_is_read_to_end(self):
+        # 거절 응답이 여러 조각으로 와도 media_upstream_rejected를 읽고 다시 보내지 않아야 합니다
+        async def chunked(request):
+            self.server.requests.append({"headers": request.headers.copy(), "body": await request.text()})
+            resp = web.StreamResponse(status=502, headers={"content-type": "application/json"})
+            await resp.prepare(request)
+            payload = json.dumps({"error": {"code": "media_upstream_rejected", "message": "x"}}).encode()
+            await resp.write(payload[:10])
+            await asyncio.sleep(0.05)
+            await resp.write(payload[10:])
+            await resp.write_eof()
+            return resp
+        app = web.Application()
+        app.router.add_post("/v1/video/generations", chunked)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        client = SeoulRouteClient(Config(api_key=EVENT_KEY, api_origin=f"http://127.0.0.1:{port}", mode="event",
+                                         max_image_bytes=1), self.session)
+        try:
+            with self.assertRaises(SeoulRouteError) as ctx:
+                await client.create(self.body, "comfyui:split")
+            self.assertEqual(ctx.exception.code, "media_upstream_rejected")
+            self.assertEqual(len(self.server.requests), 1)
+        finally:
+            await runner.cleanup()
+
+    async def test_interrupt_before_first_post_sends_nothing(self):
+        with self.assertRaises(SeoulRouteError) as ctx:
+            await self.client.create(self.body, "comfyui:i0", interrupted=lambda: True)
+        self.assertEqual(ctx.exception.code, "interrupted")
+        self.assertEqual(len(self.server.requests), 0)
+
+    async def test_interrupt_after_uncertain_reports_uncertain(self):
+        self.server.create_replies = [(500, None)]
+        calls = {"n": 0}
+
+        def interrupted():
+            calls["n"] += 1
+            return calls["n"] > 1  # 첫 POST 전에는 아니고, 재시도 대기 중에 중단
+        with self.assertRaises(SeoulRouteError) as ctx:
+            await self.client.create(self.body, "comfyui:i1", interrupted=interrupted)
+        self.assertEqual(ctx.exception.code, "create_uncertain")
+        self.assertIn("comfyui:i1", str(ctx.exception))
+
+    async def test_repeated_409_is_uncertain(self):
+        self.server.create_replies = [(409, {"error": {"code": "idempotency_conflict", "message": "x"}})] * 4
+        with self.assertRaises(SeoulRouteError) as ctx:
+            await self.client.create(self.body, "comfyui:c1")
+        self.assertEqual(ctx.exception.code, "create_uncertain")
+
+    async def test_503_kind_unavailable_retries_same_key(self):
+        self.server.create_replies = [(503, {"error": {"code": "media_kind_unavailable", "message": "x"}}), (202, None)]
+        accepted = await self.client.create(self.body, "comfyui:k503")
+        self.assertEqual(accepted["id"], JOB)
+        self.assertEqual({r["headers"].get("idempotency-key") for r in self.server.requests}, {"comfyui:k503"})
+
+    async def test_rejection_notice_is_filtered(self):
+        self.server.create_replies = [(502, {"error": {"code": "media_upstream_rejected", "message": "x"},
+                                             "seoulroute": {"rejection": EVENT_KEY, "field": "a b " + EVENT_KEY,
+                                                            "next_action": "check_settings"}})]
+        with self.assertRaises(SeoulRouteError) as ctx:
+            await self.client.create(self.body, "comfyui:r1")
+        self.assertNotIn(EVENT_KEY, str(ctx.exception))
+        self.assertIn("check_settings", str(ctx.exception))
+
+    async def test_unknown_status_and_error_code_are_not_shown(self):
+        async def weird(request):
+            return web.json_response({"task": {"id": JOB, "status": "succeeded", "results": [],
+                                               "error": {"code": EVENT_KEY}}})
+        app = web.Application()
+        app.router.add_get("/v1/video/generations/{id}", weird)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        client = SeoulRouteClient(Config(api_key=EVENT_KEY, api_origin=f"http://127.0.0.1:{port}", mode="event",
+                                         max_image_bytes=1), self.session)
+        try:
+            task = await client.get(JOB)
+            self.assertEqual(task["error_code"], "unknown")
+        finally:
+            await runner.cleanup()
+
+    async def test_wait_respects_deadline(self):
+        self.server.statuses = ["running"]
+        slept = []
+
+        async def record_sleep(seconds, interrupted):
+            slept.append(seconds)
+        client_mod.interruptible_sleep = record_sleep
+        with self.assertRaises(SeoulRouteError):
+            await self.client.wait(JOB, timeout=0.5)
+        self.assertTrue(all(s <= 0.5 for s in slept))
+
+    async def test_download_rejects_non_video(self):
+        async def html(request):
+            return web.Response(text="<html>oops</html>", content_type="text/html")
+        app = web.Application()
+        app.router.add_get("/v1/video/generations/{id}/content/{a}", html)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        client = SeoulRouteClient(Config(api_key=EVENT_KEY, api_origin=f"http://127.0.0.1:{port}", mode="event",
+                                         max_image_bytes=1), self.session)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                with self.assertRaises(SeoulRouteError) as ctx:
+                    await client.download(JOB, ASSET, Path(tmp) / "x.mp4")
+                self.assertEqual(ctx.exception.code, "unexpected_response")
+                self.assertEqual(ctx.exception.job_id, JOB)
+                self.assertFalse((Path(tmp) / "x.mp4").exists())
+        finally:
+            await runner.cleanup()
+
+
+class FlowTest(ServerCase):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.log = Path(self.tmp.name)
+
+    async def asyncTearDown(self):
+        self.tmp.cleanup()
+        await super().asyncTearDown()
+
+    async def _run(self, **kw):
+        from seoulroute_nodes.flow import Hooks, generate
+        return await generate(self.client, self.body, log_dir=self.log, timeout=60,
+                              dest=self.log / "out.mp4", hooks=Hooks(**kw))
+
+    async def test_success_closes_the_entry(self):
+        from seoulroute_nodes import jobs
+        result = await self._run()
+        self.assertEqual(result.job_id, JOB)
+        self.assertFalse(result.resumed)
+        self.assertIsNone(jobs.find_open(self.log, jobs.body_hash(self.body)))
+
+    async def test_rerun_after_wait_stop_resumes_without_post(self):
+        self.server.statuses = ["running"]
+        from seoulroute_nodes.flow import Hooks, generate
+        with self.assertRaises(SeoulRouteError) as ctx:
+            await generate(self.client, self.body, log_dir=self.log, timeout=0, dest=self.log / "o.mp4", hooks=Hooks())
+        self.assertEqual(ctx.exception.code, "wait_timeout")
+        self.assertEqual(len(self.server.requests), 1)
+        self.server.statuses = ["succeeded"]
+        result = await self._run()
+        self.assertTrue(result.resumed)
+        self.assertEqual(len(self.server.requests), 1)  # 두 번째 실행은 POST하지 않음
+
+    async def test_rerun_after_uncertain_reuses_key(self):
+        self.server.create_replies = [(503, None)] * 4
+        with self.assertRaises(SeoulRouteError) as ctx:
+            await self._run()
+        self.assertEqual(ctx.exception.code, "create_uncertain")
+        self.server.create_replies = [(202, None)]
+        result = await self._run()
+        self.assertTrue(result.resumed)
+        keys = {r["headers"].get("idempotency-key") for r in self.server.requests}
+        self.assertEqual(len(keys), 1)
+
+    async def test_definite_rejection_allows_new_key(self):
+        self.server.create_replies = [(402, {"error": {"code": "limit_exceeded", "message": "x"}})]
+        with self.assertRaises(SeoulRouteError):
+            await self._run()
+        result = await self._run()
+        self.assertFalse(result.resumed)
+        keys = [r["headers"].get("idempotency-key") for r in self.server.requests]
+        self.assertEqual(len(set(keys)), 2)
+
+
+class ConfigTypeTest(unittest.TestCase):
+    def test_models_wrong_types(self):
+        from seoulroute_nodes.config import valid_models
+        self.assertEqual(valid_models("abc"), ())
+        self.assertEqual(valid_models(3), ())
+        self.assertEqual(valid_models(["ok-1", 3, "bad model"]), ("ok-1",))
+
+    def test_catalog_wrong_types(self):
+        validate("x", duration=5, resolution="720P", ratio=None, first_frame=0, references=0, image_bytes=[],
+                 capability={"duration": 5, "image_input": "text", "resolutions": "720P"})

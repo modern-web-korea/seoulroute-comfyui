@@ -67,6 +67,16 @@ def parse_api_origin(raw: str) -> str | None:
     return None
 
 
+MODEL_ID = re.compile(r"[a-zA-Z0-9_.:/-]{1,128}")
+
+
+def valid_models(value: object) -> tuple[str, ...]:
+    """config.json의 models는 문자열 목록만 받습니다. 다른 형식은 무시합니다."""
+    if not isinstance(value, list):
+        return ()
+    return tuple(m for m in value if isinstance(m, str) and MODEL_ID.fullmatch(m))
+
+
 def config_dir() -> Path | None:
     override = os.environ.get(ENV_CONFIG_DIR)
     if override:
@@ -97,7 +107,13 @@ def _read_file(directory: Path | None) -> dict:
 def load_config(env: dict[str, str] | None = None) -> Config:
     env = os.environ if env is None else env
     directory = config_dir()
-    file_values = _read_file(directory)
+    try:
+        file_values = _read_file(directory)
+    except SeoulRouteError:
+        # 환경 변수에 키가 있으면 깨진 설정 파일 때문에 막지 않습니다
+        if not (env.get(ENV_API_KEY) or "").strip():
+            raise
+        file_values = {}
 
     api_key = (env.get(ENV_API_KEY) or str(file_values.get("api_key") or "")).strip()
     if not api_key:
@@ -120,8 +136,7 @@ def load_config(env: dict[str, str] | None = None) -> Config:
     if not isinstance(max_mb, int) or not 1 <= max_mb <= SERVER_MAX_IMAGE_MB:
         max_mb = DEFAULT_MAX_IMAGE_MB
 
-    extra = file_values.get("models") or []
-    extra_models = tuple(m for m in extra if isinstance(m, str) and re.fullmatch(r"[a-zA-Z0-9_.:/-]{1,128}", m))
+    extra_models = valid_models(file_values.get("models"))
 
     return Config(
         api_key=api_key,
@@ -139,5 +154,4 @@ def extra_models_from_file() -> tuple[str, ...]:
         values = _read_file(config_dir())
     except SeoulRouteError:
         return ()
-    extra = values.get("models") or []
-    return tuple(m for m in extra if isinstance(m, str) and re.fullmatch(r"[a-zA-Z0-9_.:/-]{1,128}", m))
+    return valid_models(values.get("models"))

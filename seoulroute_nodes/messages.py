@@ -53,8 +53,8 @@ MESSAGES: dict[str, tuple[str, str]] = {
         "The model cannot be used right now or the requested amount is over the limit. Nothing was charged.",
     ),
     "conflict": (
-        "같은 요청이 아직 처리 중입니다. 잠시 뒤 다시 실행해 주세요.",
-        "The same request is still being processed. Run again shortly.",
+        "같은 요청이 아직 처리 중입니다. 입력을 바꾸지 말고 잠시 뒤 다시 실행하면 같은 멱등 키로 이어서 확인합니다.",
+        "The same request is still being processed. Run again shortly without changing the inputs; the node reuses the same idempotency key.",
     ),
     "not_found": (
         "작업을 찾을 수 없거나 결과가 없습니다. 작업 ID를 확인해 주세요. 결과는 7일 동안만 보관합니다.",
@@ -109,8 +109,8 @@ MESSAGES: dict[str, tuple[str, str]] = {
         "The server took too long to respond.",
     ),
     "create_uncertain": (
-        "접수 응답을 받지 못했습니다. 접수됐을 수도 있으니 새로 만들기 전에 기록 파일(ComfyUI/user/seoulroute/jobs.jsonl)이나 포털에서 작업을 확인해 주세요.",
-        "No reply was received, so the job may or may not have been accepted. Before creating a new one, check the job log (ComfyUI/user/seoulroute/jobs.jsonl) or the portal.",
+        "접수 응답을 받지 못했습니다. 접수됐을 수도 있습니다. 입력을 바꾸지 말고 다시 실행하면 같은 멱등 키로 보내므로 새 작업이 생기지 않습니다. 입력을 바꾸면 새 유료 작업이 됩니다.",
+        "No reply was received, so the job may have been accepted. Run again without changing the inputs: the node resends with the same idempotency key, so no new job is made. Changing the inputs creates a new paid job.",
     ),
     # 작업 상태
     "job_failed": (
@@ -126,12 +126,12 @@ MESSAGES: dict[str, tuple[str, str]] = {
         "The job was cancelled, so there is no result.",
     ),
     "wait_timeout": (
-        "정한 시간 안에 끝나지 않아 기다리기를 멈췄습니다. 작업은 계속 진행되니 SeoulRoute Video (Fetch) 노드에 작업 ID를 넣어 결과를 받아 주세요.",
-        "The job did not finish in time, so waiting stopped. The job keeps running; put its job ID in the SeoulRoute Video (Fetch) node to get the result.",
+        "정한 시간 안에 끝나지 않아 기다리기를 멈췄습니다. 작업은 계속 진행됩니다. 입력을 바꾸지 않고 다시 실행하거나 SeoulRoute Video (Fetch) 노드에 작업 ID를 넣으면 새 비용 없이 결과를 받습니다.",
+        "The job did not finish in time, so waiting stopped. The job keeps running. Run again without changing the inputs, or put the job ID in the SeoulRoute Video (Fetch) node, to get the result at no extra cost.",
     ),
     "interrupted": (
-        "실행을 멈춰 기다리기를 그만뒀습니다. 작업은 취소되지 않았으니 SeoulRoute Video (Fetch) 노드에 작업 ID를 넣어 결과를 받을 수 있습니다.",
-        "Waiting stopped because the run was interrupted. The job was not cancelled; put its job ID in the SeoulRoute Video (Fetch) node to get the result.",
+        "실행을 멈췄습니다. 이미 접수된 작업은 취소되지 않았으니, 입력을 바꾸지 않고 다시 실행하거나 SeoulRoute Video (Fetch) 노드에 작업 ID를 넣어 결과를 받을 수 있습니다.",
+        "The run was interrupted. A job that was already accepted is not cancelled; run again without changing the inputs, or put its job ID in the SeoulRoute Video (Fetch) node, to get the result.",
     ),
     "download_incomplete": (
         "결과 파일을 끝까지 받지 못했습니다. Fetch 노드로 다시 받아 주세요.",
@@ -161,6 +161,10 @@ MESSAGES: dict[str, tuple[str, str]] = {
     "image_too_large": (
         "이미지를 허용 크기 안으로 줄이지 못했습니다. 더 작은 이미지를 연결해 주세요.",
         "The image could not be reduced below the allowed size. Connect a smaller image.",
+    ),
+    "first_frame_batch": (
+        "first_frame에는 이미지 한 장만 연결해 주세요. 여러 장이면 reference_images를 쓰거나 한 장을 골라 주세요.",
+        "Connect exactly one image to first_frame. For several images use reference_images, or pick one image.",
     ),
     "too_many_images": (
         "참고 이미지가 너무 많습니다. 모델이 받는 장수 안으로 줄여 주세요.",

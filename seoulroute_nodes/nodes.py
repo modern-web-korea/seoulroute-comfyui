@@ -1,24 +1,26 @@
-"""ComfyUI V3 노드 정의입니다."""
+"""ComfyUI V3 노드 정의입니다. 실행 흐름은 flow.py에 있습니다."""
 
 from __future__ import annotations
 
-import io
 import json
 import uuid
+from pathlib import Path
 
 import aiohttp
 from typing_extensions import override
 
 from comfy_api.latest import ComfyExtension, InputImpl, IO
 
-from . import jobs
 from .client import JOB_ID, SeoulRouteClient
 from .config import extra_models_from_file, load_config
 from .errors import SeoulRouteError
+from .flow import Hooks, generate, wait_and_download
 from .images import encode_png, tensor_to_pils, to_data_uri
+from .messages import text
 from .request import RATIOS, RESOLUTIONS, build_body, model_list, validate
 
 CATEGORY = "SeoulRoute/video"
+MAX_REFERENCES = 9
 
 
 def _interrupted() -> bool:
@@ -30,43 +32,38 @@ def _interrupted() -> bool:
         return False
 
 
-def _progress(node_id: str | None, message: str) -> None:
-    if not node_id:
-        return
+def _hooks(node_id: str | None) -> Hooks:
+    def progress(message: str) -> None:
+        if not node_id:
+            return
+        try:
+            from server import PromptServer
+
+            PromptServer.instance.send_progress_text(message, node_id)
+        except Exception:
+            pass
+
+    return Hooks(interrupted=_interrupted, progress=progress)
+
+
+def _download_path() -> Path:
+    """ComfyUI 임시 폴더에 받습니다. 이 폴더는 ComfyUI가 시작할 때 비웁니다."""
     try:
-        from server import PromptServer
+        import folder_paths
 
-        PromptServer.instance.send_progress_text(message, node_id)
+        base = Path(folder_paths.get_temp_directory())
     except Exception:
-        pass
+        import tempfile
+
+        base = Path(tempfile.gettempdir())
+    return base / "seoulroute" / f"{uuid.uuid4()}.mp4"
 
 
-def _tick(node_id: str | None, job_id: str):
-    def on_tick(status: str, elapsed: float) -> None:
-        _progress(node_id, f"SeoulRoute: {status}, {int(elapsed)}s\njob_id: {job_id}")
-
-    return on_tick
-
-
-def _video(data: bytes):
-    return InputImpl.VideoFromFile(io.BytesIO(data))
-
-
-async def _wait_and_download(client: SeoulRouteClient, job_id: str, timeout: float, node_id: str | None) -> bytes:
-    task = await client.wait(job_id, timeout=timeout, interrupted=_interrupted, on_tick=_tick(node_id, job_id))
-    status = task["status"]
-    if status == "failed":
-        code = (task.get("error") or {}).get("code")
-        raise SeoulRouteError("job_outcome_unknown" if code == "outcome_unknown" else "job_failed",
-                              job_id=job_id, detail=f"error: {code}" if code else None)
-    if status == "cancelled":
-        raise SeoulRouteError("job_cancelled", job_id=job_id)
-    results = task.get("results") or []
-    asset_id = results[0].get("id") if results and isinstance(results[0], dict) else None
-    if asset_id is None and not task.get("content"):
-        raise SeoulRouteError("no_result", job_id=job_id)
-    _progress(node_id, f"SeoulRoute: downloading\njob_id: {job_id}")
-    return await client.download(job_id, asset_id, interrupted=_interrupted)
+def _batch_size(images) -> int:
+    if images is None:
+        return 0
+    shape = getattr(images, "shape", None)
+    return int(shape[0]) if shape is not None and len(shape) == 4 else 1
 
 
 class SeoulRouteVideoGenerate(IO.ComfyNode):
@@ -79,8 +76,8 @@ class SeoulRouteVideoGenerate(IO.ComfyNode):
             category=CATEGORY,
             description=(
                 "Create a video with the SeoulRoute API. Set SEOULROUTE_API_KEY before starting ComfyUI. "
-                "Each run creates a new paid job. "
-                "서울라우트 API로 동영상을 만듭니다. 실행할 때마다 새 유료 작업이 생깁니다."
+                "Each new set of inputs creates a paid job; running again with unchanged inputs reuses the same job. "
+                "서울라우트 API로 동영상을 만듭니다. 입력이 바뀔 때마다 새 유료 작업이 생깁니다."
             ),
             inputs=[
                 IO.Combo.Input("model", options=models, default=models[0],
@@ -89,15 +86,15 @@ class SeoulRouteVideoGenerate(IO.ComfyNode):
                 IO.Int.Input("duration", default=5, min=1, max=60, step=1, tooltip="Seconds. 길이(초)"),
                 IO.Combo.Input("resolution", options=list(RESOLUTIONS), default="720P"),
                 IO.Combo.Input("ratio", options=list(RATIOS), default="16:9",
-                               tooltip="auto: let the model decide (usually with first_frame)"),
+                               tooltip="auto: let the model decide (use with first_frame)"),
                 IO.Int.Input("seed", default=0, min=0, max=2147483647,
                              control_after_generate=IO.ControlAfterGenerate.fixed,
-                             tooltip="Fixed by default so re-queuing does not create a new paid job."),
+                             tooltip="Fixed by default. Changing the seed creates a new paid job."),
                 IO.Int.Input("timeout_minutes", default=15, min=1, max=60, advanced=True,
-                             tooltip="Stop waiting after this. The job keeps running; use the Fetch node."),
-                IO.Image.Input("first_frame", optional=True, tooltip="i2v first frame. 첫 장면 이미지"),
+                             tooltip="Stop waiting after this. The job keeps running; run again or use the Fetch node."),
+                IO.Image.Input("first_frame", optional=True, tooltip="i2v first frame, one image. 첫 장면 이미지 한 장"),
                 IO.Image.Input("reference_images", optional=True,
-                               tooltip="r2v reference images (batch). 참고 이미지(배치)"),
+                               tooltip="r2v reference images (batch, up to 9). 참고 이미지(배치)"),
             ],
             outputs=[
                 IO.Video.Output(display_name="video"),
@@ -111,16 +108,18 @@ class SeoulRouteVideoGenerate(IO.ComfyNode):
     async def execute(cls, model: str, prompt: str, duration: int, resolution: str, ratio: str, seed: int,
                       timeout_minutes: int = 15, first_frame=None, reference_images=None) -> IO.NodeOutput:
         config = load_config()
-        node_id = cls.hidden.unique_id if cls.hidden else None
+        hooks = _hooks(cls.hidden.unique_id if cls.hidden else None)
 
-        firsts = tensor_to_pils(first_frame)[:1]
-        refs = tensor_to_pils(reference_images)
-        first_png = [encode_png(img, config.max_image_bytes) for img in firsts]
-        ref_png = [encode_png(img, config.max_image_bytes) for img in refs]
+        # 변환 전에 장수부터 봅니다. 큰 배치를 PNG로 만든 뒤 거절하지 않게 하려는 것입니다.
+        if _batch_size(first_frame) > 1:
+            raise SeoulRouteError("first_frame_batch")
+        if _batch_size(reference_images) > MAX_REFERENCES:
+            raise SeoulRouteError("too_many_images", detail=f"max: {MAX_REFERENCES}")
+        first_png = [encode_png(img, config.max_image_bytes) for img in tensor_to_pils(first_frame)]
+        ref_png = [encode_png(img, config.max_image_bytes) for img in tensor_to_pils(reference_images)]
         ratio_value = None if ratio == "auto" else ratio
 
-        timeout = aiohttp.ClientTimeout(total=None)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with aiohttp.ClientSession() as session:
             client = SeoulRouteClient(config, session)
             capability = None
             try:
@@ -129,29 +128,21 @@ class SeoulRouteVideoGenerate(IO.ComfyNode):
                         capability = m
             except SeoulRouteError:
                 capability = None  # 조건을 못 받으면 서버 검사에 맡깁니다
+            if first_png and (model.endswith("-i2v") or (capability is not None and capability.get("ratios") is None)):
+                ratio_value = None  # 첫 장면 이미지의 비율을 따르는 모델입니다
             validate(model, duration=duration, resolution=resolution, ratio=ratio_value,
                      first_frame=len(first_png), references=len(ref_png),
                      image_bytes=[len(b) for b in first_png + ref_png], capability=capability)
             body = build_body(model, prompt, duration=duration, resolution=resolution, ratio=ratio_value, seed=seed,
                               first_frame=to_data_uri(first_png[0]) if first_png else None,
                               references=[to_data_uri(b) for b in ref_png])
+            result = await generate(client, body, log_dir=config.config_dir, timeout=timeout_minutes * 60,
+                                    dest=_download_path(), hooks=hooks)
 
-            idem = f"comfyui:{uuid.uuid4()}"
-            jobs.record(config.config_dir, "submitting", idempotency_key=idem, model=model, duration=duration)
-            _progress(node_id, "SeoulRoute: submitting")
-            accepted = await client.create(
-                body, idem, interrupted=_interrupted,
-                on_retry=lambda n, code: _progress(node_id, f"SeoulRoute: retrying submit ({n}, {code})"))
-            job_id = accepted["id"]
-            jobs.record(config.config_dir, "accepted", idempotency_key=idem, job_id=job_id, model=model)
-
-            data = await _wait_and_download(client, job_id, timeout_minutes * 60, node_id)
-            jobs.record(config.config_dir, "downloaded", job_id=job_id, bytes=len(data))
-
-        info = json.dumps({"job_id": job_id, "model": model, "duration": duration, "resolution": resolution,
-                           "ratio": ratio_value, "seed": seed, "bytes": len(data)}, ensure_ascii=False)
-        _progress(node_id, f"SeoulRoute: done\njob_id: {job_id}")
-        return IO.NodeOutput(_video(data), job_id, info)
+        info = json.dumps({"job_id": result.job_id, "model": model, "duration": duration, "resolution": resolution,
+                           "ratio": ratio_value, "seed": seed, "bytes": result.size, "resumed": result.resumed},
+                          ensure_ascii=False)
+        return IO.NodeOutput(InputImpl.VideoFromFile(str(result.path)), result.job_id, info)
 
 
 class SeoulRouteVideoFetch(IO.ComfyNode):
@@ -179,12 +170,28 @@ class SeoulRouteVideoFetch(IO.ComfyNode):
         if not JOB_ID.fullmatch(job_id):
             raise SeoulRouteError("invalid_job_id")
         config = load_config()
-        node_id = cls.hidden.unique_id if cls.hidden else None
+        hooks = _hooks(cls.hidden.unique_id if cls.hidden else None)
+        dest = _download_path()
         async with aiohttp.ClientSession() as session:
             client = SeoulRouteClient(config, session)
-            data = await _wait_and_download(client, job_id, timeout_minutes * 60, node_id)
-        info = json.dumps({"job_id": job_id, "bytes": len(data)})
-        return IO.NodeOutput(_video(data), info)
+            size = await wait_and_download(client, job_id, timeout=timeout_minutes * 60, dest=dest, hooks=hooks)
+        info = json.dumps({"job_id": job_id, "bytes": size})
+        return IO.NodeOutput(InputImpl.VideoFromFile(str(dest)), info)
+
+
+def describe_model(m: dict) -> str:
+    dur = m.get("duration") if isinstance(m.get("duration"), dict) else {}
+    res = "/".join(str(r) for r in (m.get("resolutions") or []) if isinstance(r, str))
+    ratios = "/".join(str(r) for r in (m.get("ratios") or []) if isinstance(r, str)) or "-"
+    line = f"model {m['id']}: {dur.get('min')}~{dur.get('max')}s, {res}, ratios {ratios}"
+    rule = m.get("image_input")
+    if isinstance(rule, dict):
+        mb = rule.get("max_bytes")
+        size = f", <= {mb // (1024 * 1024)}MB" if isinstance(mb, int) else ""
+        line += f", images {rule.get('mode')} {rule.get('min')}~{rule.get('max')}{size}"
+    else:
+        line += ", text only"
+    return line
 
 
 class SeoulRouteAccount(IO.ComfyNode):
@@ -213,15 +220,10 @@ class SeoulRouteAccount(IO.ComfyNode):
             if config.mode == "event":
                 usage = await client.event_usage()
                 for k in ("limit", "usage_remaining", "usage_pending", "usage_updated_at"):
-                    if k in usage:
+                    if isinstance(usage.get(k), (str, int, float)):
                         lines.append(f"{k}: {usage[k]}")
-                for m in await client.video_models():
-                    dur = m.get("duration") or {}
-                    lines.append(f"model {m['id']}: {dur.get('min')}~{dur.get('max')}s, "
-                                 f"{'/'.join(m.get('resolutions') or [])}, ratios {'/'.join(m.get('ratios') or []) or '-'}")
+                lines.extend(describe_model(m) for m in await client.video_models())
             else:
-                from .messages import text
-
                 lines.append(text("usage_general_key"))
         out = "\n".join(lines)
         return IO.NodeOutput(out, ui={"text": (out,)})

@@ -56,11 +56,15 @@ Optional settings in `config.json`:
 
 ## Cost and safety
 
-- **Each run of SeoulRoute Video creates a paid job.** Re-queuing the same graph with unchanged inputs uses the ComfyUI cache and does not call the API again. `seed` is set to `fixed` by default for this reason; switching it to `randomize` creates a new paid job on every queue.
-- Every submit carries an idempotency key. If the network drops while submitting, the node retries with the same key, so the server returns the same job instead of creating a second one.
-- If waiting stops (timeout, interrupt or a ComfyUI restart), the job is **not** cancelled. Put the `job_id` into **SeoulRoute Video (Fetch)** to get the result without paying again. Job IDs are also written to `ComfyUI/user/seoulroute/jobs.jsonl` (no prompts or images are stored).
+- **Each new set of inputs to SeoulRoute Video creates a paid job.** Changing the prompt, an image, the seed or any setting counts as new inputs. `seed` is `fixed` by default; switching it to `randomize` creates a new paid job on every queue.
+- Running again with **unchanged** inputs does not pay twice. After a success ComfyUI reuses its cache. After a stop (timeout, interrupt, network loss or a ComfyUI restart within 24 hours) the node finds the earlier submission in `ComfyUI/user/seoulroute/jobs.jsonl` and continues the same job, or resends with the same idempotency key, instead of creating a new one. The log keeps a hash of the request, never the prompt or images.
+- You can also put a `job_id` into **SeoulRoute Video (Fetch)** to get a result without paying again. Stopping a run never cancels an accepted job.
 - Results are kept on the server for 7 days.
 - Requests go only to the configured API address, and redirects are never followed, so your key is not sent anywhere else. The key never appears in logs, errors or node outputs.
+
+## Models
+
+The model list starts with `happyhorse-1.1-t2v`, `happyhorse-1.1-i2v` and `wan3.0-video`. What each key may use, and the allowed duration, resolution, ratio and images, is decided by the server; **SeoulRoute Usage & Models** shows them for event keys. Add another model ID with `"models"` in `config.json` when you are told it is available.
 
 ## Errors
 

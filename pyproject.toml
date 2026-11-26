@@ -15,5 +15,4 @@ Documentation = "https://github.com/modern-web-korea/seoulroute-comfyui#readme"
 [tool.comfy]
 PublisherId = "seoulroute"
 DisplayName = "SeoulRoute"
-Icon = ""
 requires-comfyui = ">=0.31.0"
