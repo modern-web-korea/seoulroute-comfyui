@@ -121,7 +121,9 @@ def find_open(directory: Path, digest: str, now: float | None = None) -> dict | 
     if not path.exists():
         return None
     now = time.time() if now is None else now
-    state: dict | None = None
+    # 키별로 상태를 따로 둡니다. 동시에 실행된 다른 키의 종료 기록이 새 키의 기록을 지우지 않게 하려는 것입니다
+    states: dict[str, dict] = {}
+    order: list[str] = []
     try:
         # 손상된 바이트가 있어도 그 줄만 건너뛰도록 대체 문자로 읽습니다
         with path.open(encoding="utf-8", errors="replace") as fh:
@@ -132,27 +134,39 @@ def find_open(directory: Path, digest: str, now: float | None = None) -> dict | 
                     continue
                 if not isinstance(line, dict) or line.get("body_hash") != digest:
                     continue
-                if line.get("event") in CLOSED:
-                    state = None
-                    continue
                 key = line.get("idempotency_key")
                 t = line.get("t")
                 if not isinstance(key, str) or not isinstance(t, int):
                     continue
-                if state is None or state["idempotency_key"] != key:
-                    state = {"idempotency_key": key, "sent": False, "t_reserved": t}
+                state = states.get(key)
+                if state is None:
+                    state = states[key] = {"idempotency_key": key, "sent": False, "t_reserved": t, "closed": False}
+                if key in order:
+                    order.remove(key)
+                order.append(key)  # 마지막으로 기록된 키가 뒤에 옵니다
                 event = line.get("event")
+                if event in CLOSED:
+                    state["closed"] = True
+                    continue
                 if event == "sent" and not state["sent"]:
                     state["sent"], state["t_sent"] = True, t
                 if isinstance(line.get("job_id"), str) and "job_id" not in state:
                     state["job_id"], state["t_accepted"] = line["job_id"], t
     except OSError as exc:
         raise JobLogError("read failed") from exc
-    if state is None:
-        return None
-    if "job_id" in state:
-        return state if now - state["t_accepted"] <= RESUME_WINDOW_ACCEPTED else None
-    if state["sent"]:
-        return state if now - state["t_sent"] <= RESUME_WINDOW else None
-    # 보내지 않은 키는 언제든 그대로 다시 써도 됩니다
-    return state
+    for key in reversed(order):
+        state = states[key]
+        if state["closed"]:
+            continue
+        state.pop("closed")
+        if "job_id" in state:
+            if now - state["t_accepted"] <= RESUME_WINDOW_ACCEPTED:
+                return state
+            continue
+        if state["sent"]:
+            if now - state["t_sent"] <= RESUME_WINDOW:
+                return state
+            continue
+        # 보내지 않은 키는 언제든 그대로 다시 써도 됩니다
+        return state
+    return None

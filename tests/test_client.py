@@ -876,9 +876,10 @@ class ReviewRound3Test(ServerCase):
 
     async def test_status_mapped_code_does_not_close(self):
         # 402에 계약상 불확실 코드가 오면 HTTP 상태로 추정한 limit_exceeded로 닫지 않습니다
-        self.server.create_replies = [(402, {"error": {"code": "outcome_unknown", "message": "x"}})]
-        with self.assertRaises(SeoulRouteError):
+        self.server.create_replies = [(402, {"error": {"code": "outcome_unknown", "message": "x"}})] * 4
+        with self.assertRaises(SeoulRouteError) as ctx:
             await self._run()
+        self.assertEqual(ctx.exception.code, "create_uncertain")
         self.server.create_replies = [(202, None)]
         result = await self._run()
         self.assertTrue(result.resumed)
@@ -965,6 +966,47 @@ class OutputTest(unittest.TestCase):
             Path(tmp, "config.json").write_text(json.dumps({"api_key": EVENT_KEY}))
             cfg = load_config({"SEOULROUTE_API_KEY": "  ", "SEOULROUTE_CONFIG_DIR": tmp})
             self.assertEqual(cfg.mode, "event")
+
+
+class CopilotReviewTest(ServerCase):
+    """Copilot 리뷰(PR #1) 회귀 시험입니다."""
+
+    async def test_oversized_202_is_uncertain(self):
+        calls = {"n": 0}
+        real = self.client._json
+
+        async def huge(*a, **kw):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise SeoulRouteError("unexpected_response")
+            return await real(*a, **kw)
+        self.client._json = huge
+        accepted = await self.client.create(self.body, "comfyui:big")
+        self.assertEqual(accepted["id"], JOB)
+
+    async def test_outcome_unknown_402_is_uncertain(self):
+        self.server.create_replies = [(402, {"error": {"code": "outcome_unknown", "message": "x"}})] * 4
+        with self.assertRaises(SeoulRouteError) as ctx:
+            await self.client.create(self.body, "comfyui:ou")
+        self.assertEqual(ctx.exception.code, "create_uncertain")
+        self.assertIn("comfyui:ou", str(ctx.exception))
+
+
+class JobsPerKeyTest(unittest.TestCase):
+    def test_old_key_terminal_event_does_not_clear_new_key(self):
+        from seoulroute_nodes import jobs
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            jobs.record(d, "reserved", idempotency_key="old", body_hash="h")
+            jobs.record(d, "sent", idempotency_key="old", body_hash="h")
+            jobs.record(d, "accepted", idempotency_key="old", body_hash="h", job_id=JOB)
+            jobs.record(d, "reserved", idempotency_key="new", body_hash="h")
+            jobs.record(d, "sent", idempotency_key="new", body_hash="h")
+            jobs.record(d, "accepted", idempotency_key="new", body_hash="h", job_id="vj_00000000-0000-4000-8000-000000000009")
+            jobs.record(d, "failed", idempotency_key="old", body_hash="h", job_id=JOB)  # 늦게 도착한 옛 키 종료
+            state = jobs.find_open(d, "h")
+            self.assertEqual(state["idempotency_key"], "new")
+            self.assertEqual(state["job_id"], "vj_00000000-0000-4000-8000-000000000009")
 
 
 def time_now():

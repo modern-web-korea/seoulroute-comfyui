@@ -155,7 +155,9 @@ def map_error(status: int, body: Any, *, scope: str = "create", job_id: str | No
 
 def _uncertain(status: int, body: Any) -> bool:
     """접수 결과를 알 수 없는 응답인지 봅니다. 5xx는 서버가 접수하지 않았다고 밝힌 코드가 아니면 불확실합니다."""
-    return status >= 500 and _error_code(body) not in NOT_ACCEPTED_5XX
+    code = _error_code(body)
+    # 서버가 결과를 모른다고 밝힌 응답은 상태 코드와 상관없이 불확실합니다
+    return code == "outcome_unknown" or (status >= 500 and code not in NOT_ACCEPTED_5XX)
 
 
 def _retry_after(headers) -> float | None:
@@ -272,7 +274,8 @@ class SeoulRouteClient:
                     "POST", "/v1/video/generations", TIMEOUT_CREATE, body=body,
                     headers={"idempotency-key": idempotency_key})
             except SeoulRouteError as err:
-                if err.code in ("timeout", "network_error"):
+                # 요청을 보낸 뒤 응답을 받지 못했거나 읽지 못한 경우(크기 상한 초과 포함)는 접수됐을 수 있습니다
+                if err.code in ("timeout", "network_error", "unexpected_response"):
                     uncertain, last_error = True, err
                     continue
                 raise give_up(err)
