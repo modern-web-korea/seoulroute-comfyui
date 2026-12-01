@@ -66,6 +66,9 @@ def parse_api_origin(raw: str) -> str | None:
         return None
     host = parts.hostname
     netloc = parts.netloc.lower()
+    # 기본 포트를 생략한 형태로 맞춥니다. 같은 서버가 다른 출처로 보이면 같은 요청을 다시 접수하게 됩니다
+    if (parts.scheme, port) in (("https", 443), ("http", 80)):
+        netloc = netloc.rsplit(":", 1)[0]
     if parts.scheme == "https":
         return f"https://{netloc}"
     if parts.scheme == "http" and host in LOOPBACK:

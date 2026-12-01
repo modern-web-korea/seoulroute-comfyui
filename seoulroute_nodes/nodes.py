@@ -16,7 +16,7 @@ from .client import JOB_ID, SeoulRouteClient
 from .config import extra_models_from_file, load_config
 from .display import describe_model, describe_usage
 from .errors import SeoulRouteError
-from .flow import Hooks, generate, wait_and_download
+from .flow import Hooks, find_previous, generate, wait_and_download
 from .images import encode_png, tensor_to_pils, to_data_uri
 from .messages import text
 from .request import RATIOS, RESOLUTIONS, build_body, model_list, validate
@@ -141,12 +141,14 @@ class SeoulRouteVideoGenerate(IO.ComfyNode):
             ref_png = await asyncio.to_thread(encode_all, reference_images)
             if first_png:
                 ratio_value = None  # 첫 장면 이미지의 비율을 따릅니다
-            validate(model, duration=duration, resolution=resolution, ratio=ratio_value,
-                     first_frame=len(first_png), references=len(ref_png),
-                     image_bytes=[len(b) for b in first_png + ref_png], capability=capability)
             body = build_body(model, prompt, duration=duration, resolution=resolution, ratio=ratio_value, seed=seed,
                               first_frame=to_data_uri(first_png[0]) if first_png else None,
                               references=[to_data_uri(b) for b in ref_png])
+            # 같은 요청의 열린 기록이 있으면 이미 접수된 작업이므로 지금의 모델 조건으로 막지 않습니다
+            if find_previous(client, body, config.config_dir) is None:
+                validate(model, duration=duration, resolution=resolution, ratio=ratio_value,
+                         first_frame=len(first_png), references=len(ref_png),
+                         image_bytes=[len(b) for b in first_png + ref_png], capability=capability)
             result = await generate(client, body, log_dir=config.config_dir, timeout=timeout_minutes * 60,
                                     dest=_download_path(), hooks=hooks)
 

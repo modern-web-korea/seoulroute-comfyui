@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import re
 import time
@@ -163,7 +164,9 @@ def _retry_after(headers) -> float | None:
         value = float(raw) if raw is not None else None
     except ValueError:
         return None
-    return min(max(value, 0.0), RETRY_AFTER_MAX) if value is not None else None
+    if value is None or not math.isfinite(value):
+        return None
+    return min(max(value, 0.0), RETRY_AFTER_MAX)
 
 
 async def interruptible_sleep(seconds: float, interrupted: Interrupted) -> None:
@@ -289,6 +292,9 @@ class SeoulRouteClient:
             if _uncertain(status, reply):
                 uncertain, last_error = True, err
                 continue
+            if err.server_code == "media_upstream_rejected":
+                # 같은 키에 대한 서버의 확정 답입니다(키 소진). 앞 시도가 불확실했어도 거절로 끝냅니다
+                raise err
             raise give_up(err)
         raise give_up()
 
@@ -366,7 +372,7 @@ class SeoulRouteClient:
                     except ValueError:
                         parsed = None
                     raise map_error(resp.status, parsed, scope="job", job_id=job_id)
-                if not (resp.content_type or "").startswith("video/"):
+                if (resp.content_type or "").lower() != "video/mp4":
                     raise SeoulRouteError("unexpected_response", status=resp.status, job_id=job_id)
                 expected = resp.content_length
                 if expected is not None and expected > DOWNLOAD_LIMIT:
@@ -398,7 +404,10 @@ class SeoulRouteClient:
                     raise SeoulRouteError("download_incomplete", job_id=job_id)
                 os.replace(part, dest)
                 return size
-        except SeoulRouteError:
+        except SeoulRouteError as err:
+            if err.job_id is None:
+                # 다운로드 단계의 모든 오류에 이어 받을 job_id를 남깁니다
+                raise SeoulRouteError(err.code, status=err.status, job_id=job_id, detail=err.detail) from err
             raise
         except asyncio.TimeoutError as exc:
             raise SeoulRouteError("timeout", job_id=job_id) from exc

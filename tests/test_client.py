@@ -785,27 +785,147 @@ class JobsLogTest(unittest.TestCase):
         from seoulroute_nodes import jobs
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
-            jobs.record(d, "submitting", idempotency_key="k1", body_hash="h")
+            jobs.record(d, "reserved", idempotency_key="k1", body_hash="h")
+            # 보내지 않은 키는 기간과 상관없이 그대로 다시 씁니다
+            self.assertFalse(jobs.find_open(d, "h", now=time_now() + 99 * 24 * 3600)["sent"])
+            jobs.record(d, "sent", idempotency_key="k1", body_hash="h")
             with (d / "jobs.jsonl").open("a") as fh:
-                fh.write("{not json\n")
-            now = json.loads((d / "jobs.jsonl").read_text().splitlines()[0])["t"]
-            self.assertEqual(jobs.find_open(d, "h", now=now)["idempotency_key"], "k1")
-            self.assertIsNone(jobs.find_open(d, "h", now=now + 25 * 3600))
+                fh.write("{not json")  # 줄바꿈 없이 끊긴 기록
+            t0 = time_now()
+            self.assertTrue(jobs.find_open(d, "h", now=t0)["sent"])
+            self.assertIsNone(jobs.find_open(d, "h", now=t0 + 25 * 3600))
+            # 다시 보내도 24시간은 처음 보낸 시각부터 셉니다
+            jobs.record(d, "sent", idempotency_key="k1", body_hash="h")
+            self.assertIsNone(jobs.find_open(d, "h", now=t0 + 25 * 3600))
             jobs.record(d, "accepted", idempotency_key="k1", body_hash="h", job_id=JOB)
-            self.assertEqual(jobs.find_open(d, "h", now=now + 25 * 3600)["job_id"], JOB)
+            self.assertEqual(jobs.find_open(d, "h", now=t0 + 6 * 24 * 3600)["job_id"], JOB)
+            self.assertIsNone(jobs.find_open(d, "h", now=t0 + 8 * 24 * 3600))
             jobs.record(d, "failed", idempotency_key="k1", body_hash="h", job_id=JOB)
             self.assertIsNone(jobs.find_open(d, "h"))
+            # 끊긴 줄 뒤의 기록도 따로 읽힙니다
+            self.assertEqual((d / "jobs.jsonl").read_text().count('"event": "sent"'), 2)
+
+    def test_invalid_utf8_line_is_skipped(self):
+        from seoulroute_nodes import jobs
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            (d / "jobs.jsonl").write_bytes(b"\xff\xfe broken\n")
+            jobs.record(d, "reserved", idempotency_key="k2", body_hash="h2")
+            self.assertEqual(jobs.find_open(d, "h2")["idempotency_key"], "k2")
+
+    def test_unreadable_log_raises(self):
+        from seoulroute_nodes import jobs
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            (d / "jobs.jsonl").mkdir()  # 읽을 수 없는 기록
+            with self.assertRaises(jobs.JobLogError):
+                jobs.find_open(d, "h")
 
     def test_lock_is_exclusive(self):
         from seoulroute_nodes import jobs
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
-            with jobs.locked(d):
-                with self.assertRaises(TimeoutError):
-                    with jobs.locked(d, timeout=0.2):
-                        pass
-            with jobs.locked(d, timeout=0.2):
-                pass
+            first = jobs.FileLock(d)
+            first.acquire()
+            second = jobs.FileLock(d, timeout=0.2)
+            with self.assertRaises(jobs.JobLogError):
+                second.acquire()
+            first.release()
+            second.acquire()
+            second.release()
+
+
+class ReviewRound3Test(ServerCase):
+    """3라운드 지적(2026-12-01) 회귀 시험입니다."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.log = Path(self.tmp.name)
+
+    async def asyncTearDown(self):
+        self.tmp.cleanup()
+        await super().asyncTearDown()
+
+    async def _run(self, log="default"):
+        from seoulroute_nodes.flow import Hooks, generate
+        return await generate(self.client, self.body, log_dir=self.log if log == "default" else log, timeout=60,
+                              dest=self.log / "out.mp4", hooks=Hooks())
+
+    async def test_no_log_dir_blocks_post(self):
+        with self.assertRaises(SeoulRouteError) as ctx:
+            await self._run(log=None)
+        self.assertEqual(ctx.exception.code, "job_log_unwritable")
+        self.assertEqual(len(self.server.requests), 0)
+
+    async def test_unreadable_log_blocks_post(self):
+        (self.log / "jobs.jsonl").mkdir()
+        with self.assertRaises(SeoulRouteError) as ctx:
+            await self._run()
+        self.assertEqual(ctx.exception.code, "job_log_unwritable")
+        self.assertEqual(len(self.server.requests), 0)
+
+    async def test_upstream_rejected_after_uncertain_closes(self):
+        self.server.create_replies = [(500, None), (502, {"error": {"code": "media_upstream_rejected", "message": "x"}})]
+        with self.assertRaises(SeoulRouteError) as ctx:
+            await self._run()
+        self.assertEqual(ctx.exception.code, "media_upstream_rejected")
+        self.server.create_replies = [(202, None)]
+        await self._run()
+        self.assertEqual(len({r["headers"].get("idempotency-key") for r in self.server.requests}), 2)
+
+    async def test_status_mapped_code_does_not_close(self):
+        # 402에 계약상 불확실 코드가 오면 HTTP 상태로 추정한 limit_exceeded로 닫지 않습니다
+        self.server.create_replies = [(402, {"error": {"code": "outcome_unknown", "message": "x"}})]
+        with self.assertRaises(SeoulRouteError):
+            await self._run()
+        self.server.create_replies = [(202, None)]
+        result = await self._run()
+        self.assertTrue(result.resumed)
+        self.assertEqual(len({r["headers"].get("idempotency-key") for r in self.server.requests}), 1)
+
+    async def test_outcome_unknown_job_is_not_recreated(self):
+        from seoulroute_nodes.flow import Hooks, generate
+        real_wait = self.client.wait
+
+        async def unknown(job_id, **kw):
+            return {"status": "failed", "error_code": "outcome_unknown"}
+        self.client.wait = unknown
+        for _ in range(2):
+            with self.assertRaises(SeoulRouteError) as ctx:
+                await self._run()
+            self.assertEqual(ctx.exception.code, "job_outcome_unknown")
+        self.client.wait = real_wait
+        self.assertEqual(len(self.server.requests), 1)
+
+    async def test_nan_retry_after_is_ignored(self):
+        self.assertIsNone(client_mod._retry_after({"retry-after": "nan"}))
+        self.assertIsNone(client_mod._retry_after({"retry-after": "inf"}))
+        self.assertEqual(client_mod._retry_after({"retry-after": "3"}), 3.0)
+
+    async def test_download_errors_keep_job_id_and_require_mp4(self):
+        async def big_error(request):
+            return web.Response(status=500, body=b"x" * (client_mod.JSON_LIMIT + 10), content_type="application/json")
+
+        async def webm(request):
+            return web.Response(body=b"abc", content_type="video/webm")
+        app = web.Application()
+        app.router.add_get("/v1/video/generations/{id}/content", big_error)
+        app.router.add_get("/v1/video/generations/{id}/content/{a}", webm)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        client = SeoulRouteClient(Config(api_key=EVENT_KEY, api_origin=f"http://127.0.0.1:{port}", mode="event",
+                                         max_image_bytes=1), self.session)
+        try:
+            for asset in (None, ASSET):
+                with self.assertRaises(SeoulRouteError) as ctx:
+                    await client.download(JOB, asset, self.log / "x.mp4")
+                self.assertEqual(ctx.exception.job_id, JOB)
+        finally:
+            await runner.cleanup()
 
 
 class OutputTest(unittest.TestCase):
@@ -834,6 +954,8 @@ class OutputTest(unittest.TestCase):
                          ["limit: 100", "usage_updated_at: 2026-11-26T12:00:00+09:00"])
 
     def test_origin_edge_cases(self):
+        self.assertEqual(parse_api_origin("https://example.com:443"), "https://example.com")
+        self.assertEqual(parse_api_origin("http://127.0.0.1:80"), "http://127.0.0.1")
         self.assertIsNone(parse_api_origin("https://example.com:"))
         self.assertIsNone(parse_api_origin("https://example.com:0"))
         self.assertIsNone(parse_api_origin("https://exa mple.com"))
