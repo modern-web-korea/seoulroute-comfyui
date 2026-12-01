@@ -137,8 +137,8 @@ class SeoulRouteVideoGenerate(IO.ComfyNode):
                 return [encode_png(img, config.max_image_bytes) for img in tensor_to_pils(images)]
 
             # PNG 최적화는 오래 걸릴 수 있어 이벤트 루프 밖에서 합니다
-            first_png = await asyncio.to_thread(encode_all, first_frame)
-            ref_png = await asyncio.to_thread(encode_all, reference_images)
+            first_png, ref_png = await asyncio.gather(asyncio.to_thread(encode_all, first_frame),
+                                                      asyncio.to_thread(encode_all, reference_images))
             if first_png:
                 ratio_value = None  # 첫 장면 이미지의 비율을 따릅니다
             body = build_body(model, prompt, duration=duration, resolution=resolution, ratio=ratio_value, seed=seed,

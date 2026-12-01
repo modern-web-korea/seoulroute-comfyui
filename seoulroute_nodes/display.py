@@ -23,7 +23,7 @@ def describe_model(m: dict) -> str:
     """서버가 준 모델 조건을 보여 줍니다. 계약 형식에 맞는 값만 씁니다."""
     model_id = m.get("id") if isinstance(m.get("id"), str) and MODEL_ID.fullmatch(m["id"]) else "?"
     dur = m.get("duration") if isinstance(m.get("duration"), dict) else {}
-    res = "/".join(_safe_list(m.get("resolutions")))
+    res = "/".join(_safe_list(m.get("resolutions"))) or "-"
     ratios = "/".join(_safe_list(m.get("ratios"))) or "-"
     line = f"model {model_id}: {_int(dur.get('min'))}~{_int(dur.get('max'))}s, {res}, ratios {ratios}"
     rule = m.get("image_input")

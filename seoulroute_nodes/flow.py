@@ -70,6 +70,19 @@ def request_digest(client: SeoulRouteClient, body: dict) -> str:
     return jobs.body_hash({"origin": client.config.api_origin, "key": fingerprint, "body": body})
 
 
+async def _record(directory: Path, event: str, **fields: object) -> bool:
+    """잠금 안에서 기록합니다. Windows는 추가 쓰기가 원자적이지 않아 다른 실행과 줄이 겹칠 수 있습니다."""
+    lock = jobs.FileLock(directory)
+    try:
+        await asyncio.to_thread(lock.acquire)
+    except (OSError, jobs.JobLogError):
+        return False
+    try:
+        return jobs.record(directory, event, **fields)
+    finally:
+        lock.release()
+
+
 def _require_dir(log_dir: Path | None) -> Path:
     if log_dir is None:
         # 기록 없이 접수하면 연결이 끊겼을 때 같은 작업을 이어 받을 수 없습니다
@@ -122,10 +135,10 @@ async def generate(client: SeoulRouteClient, body: dict, *, log_dir: Path | None
                 on_retry=lambda n, code: hooks.progress(f"SeoulRoute: retrying submit ({n}, {code})"))
         except SeoulRouteError as err:
             if err.code != "create_uncertain" and getattr(err, "server_code", None) in DEFINITE_SERVER_CODES:
-                jobs.record(directory, "rejected", idempotency_key=key, body_hash=digest, code=err.server_code)
+                await _record(directory, "rejected", idempotency_key=key, body_hash=digest, code=err.server_code)
             raise
         job_id = accepted["id"]
-        jobs.record(directory, "accepted", idempotency_key=key, body_hash=digest, job_id=job_id, model=model)
+        await _record(directory, "accepted", idempotency_key=key, body_hash=digest, job_id=job_id, model=model)
     else:
         hooks.progress(f"SeoulRoute: resuming the accepted job\njob_id: {job_id}")
 
@@ -133,8 +146,8 @@ async def generate(client: SeoulRouteClient, body: dict, *, log_dir: Path | None
         size = await wait_and_download(client, job_id, timeout=timeout, dest=dest, hooks=hooks)
     except SeoulRouteError as err:
         if err.code in FINAL_JOB_FAILURES:
-            jobs.record(directory, "failed", idempotency_key=key, body_hash=digest, job_id=job_id, code=err.code)
+            await _record(directory, "failed", idempotency_key=key, body_hash=digest, job_id=job_id, code=err.code)
         raise
-    jobs.record(directory, "downloaded", idempotency_key=key, body_hash=digest, job_id=job_id, bytes=size)
+    await _record(directory, "downloaded", idempotency_key=key, body_hash=digest, job_id=job_id, bytes=size)
     hooks.progress(f"SeoulRoute: done\njob_id: {job_id}")
     return Result(job_id=job_id, path=dest, size=size, resumed=resumed)
