@@ -1,6 +1,7 @@
 name: Publish to Comfy Registry
 
 # 게시는 사람이 Actions 화면에서 직접 실행할 때만 합니다(버전을 올려 main에 합쳐도 자동 게시하지 않음).
+# Comfy-Org/publish-node-action@1.0.1은 comfy-cli 최신판에 없는 `--yes` 옵션을 써서 실패하므로 comfy-cli를 버전 고정해 직접 부릅니다.
 on:
   workflow_dispatch:
 
@@ -15,7 +16,16 @@ jobs:
     steps:
       - name: Check out code
         uses: actions/checkout@v4
-      - name: Publish custom node
-        uses: Comfy-Org/publish-node-action@1.0.1
+      - uses: actions/setup-python@v5
         with:
-          personal_access_token: ${{ secrets.REGISTRY_ACCESS_TOKEN }}
+          python-version: "3.11"
+      - name: Install comfy-cli
+        run: pip install comfy-cli==1.29.0
+      - name: Disable tracking
+        run: comfy --skip-prompt tracking disable
+      - name: Validate custom node
+        run: comfy --skip-prompt node validate
+      - name: Publish custom node
+        env:
+          REGISTRY_ACCESS_TOKEN: ${{ secrets.REGISTRY_ACCESS_TOKEN }}
+        run: comfy --skip-prompt node publish --token "$REGISTRY_ACCESS_TOKEN"
