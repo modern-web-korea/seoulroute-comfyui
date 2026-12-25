@@ -38,11 +38,25 @@ def describe_model(m: dict) -> str:
 
 
 def describe_usage(usage: dict) -> list[str]:
-    lines = []
-    for k in ("limit", "usage_remaining", "usage_pending"):
-        v = usage.get(k)
-        if isinstance(v, (int, float)) and not isinstance(v, bool) or isinstance(v, str) and _AMOUNT.fullmatch(v):
-            lines.append(f"{k}: {v}")
+    """행사 이용 금액은 원화입니다. 미확인·잠정·확정과 미반영 요청을 구분합니다."""
+    def amount(value) -> str:
+        if isinstance(value, (int, float, str)) and _AMOUNT.fullmatch(str(value)):
+            return f"{value} KRW"
+        return "미확인 / unknown"
+
+    used = usage.get("usage")
+    used = used if isinstance(used, dict) else {}
+    state = used.get("state")
+    label = "잠정 / provisional" if state == "provisional" else "확정 / final"
+    usage_text = (f"{amount(used.get('amount'))} ({label})"
+                  if state in ("provisional", "final") and _AMOUNT.fullmatch(str(used.get("amount")))
+                  else "미확인 / unknown")
+    lines = [f"한도 / limit: {amount(usage.get('limit'))}", f"사용액 / usage: {usage_text}",
+             f"남은 한도 / usage_remaining: {amount(usage.get('usage_remaining'))}"]
+    if usage.get("usage_pending") is True:
+        lines.append("미반영 요청이 있어 사용액이 늘어날 수 있습니다. Pending requests may increase usage.")
+    if usage.get("has_unsettled_usage") is True:
+        lines.append("정산되지 않은 사용 내역이 있습니다. Some usage is unsettled.")
     v = usage.get("usage_updated_at")
     if isinstance(v, str) and _TIME.fullmatch(v):
         lines.append(f"usage_updated_at: {v}")

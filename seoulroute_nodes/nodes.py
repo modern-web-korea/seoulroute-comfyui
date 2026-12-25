@@ -123,14 +123,6 @@ class SeoulRouteVideoGenerate(IO.ComfyNode):
 
         async with aiohttp.ClientSession() as session:
             client = SeoulRouteClient(config, session)
-            capability = None
-            try:
-                for m in await client.video_models():
-                    if m.get("id") == model:
-                        capability = m
-            except SeoulRouteError:
-                # 조건을 못 받으면 서버 검사에 맡깁니다. 서버는 접수할 때 판본 조건을 다시 검사합니다
-                capability = None
             # 본문은 노드 입력과 설정만으로 정해집니다. 모델 조건 조회가 성공했는지에 따라 본문이 바뀌면
             # 다시 실행할 때 앞 접수를 찾지 못하기 때문입니다. 모델 조건은 아래 검사에만 씁니다.
             def encode_all(images) -> list[bytes]:
@@ -146,6 +138,12 @@ class SeoulRouteVideoGenerate(IO.ComfyNode):
                               references=[to_data_uri(b) for b in ref_png])
             # 같은 요청의 열린 기록이 있으면 이미 접수된 작업이므로 지금의 모델 조건으로 막지 않습니다
             if find_previous(client, body, config.config_dir) is None:
+                capability = None
+                if config.mode == "event":
+                    catalog = await client.video_models()
+                    capability = next((m for m in catalog if m["id"] == model), None)
+                    if capability is None:
+                        raise SeoulRouteError("model_not_allowed")
                 validate(model, duration=duration, resolution=resolution, ratio=ratio_value,
                          first_frame=len(first_png), references=len(ref_png),
                          image_bytes=[len(b) for b in first_png + ref_png], capability=capability)
@@ -200,8 +198,8 @@ class SeoulRouteAccount(IO.ComfyNode):
             display_name="SeoulRoute Usage & Models",
             category=CATEGORY,
             description=(
-                "Show the remaining limit (event key) and the video models this key can use. Free. "
-                "남은 한도(행사 키)와 쓸 수 있는 모델을 보여 줍니다. 비용이 들지 않습니다."
+                "Connect info to Preview as Text. Shows event limits and video models, or general models for console keys. Free. "
+                "행사 키의 남은 한도와 영상 모델 또는 콘솔 키의 일반 모델 목록을 확인합니다. info를 Preview as Text에 연결하세요."
             ),
             inputs=[IO.Int.Input("refresh", default=0, min=0, max=1000000,
                                  control_after_generate=IO.ControlAfterGenerate.increment)],
@@ -219,7 +217,9 @@ class SeoulRouteAccount(IO.ComfyNode):
                 lines.extend(describe_usage(await client.event_usage()))
                 lines.extend(describe_model(m) for m in await client.video_models())
             else:
+                models = await client.general_models()
                 lines.append(text("usage_general_key"))
+                lines.append("GET /v1/models: " + (", ".join(models) or "—"))
         out = "\n".join(lines).replace(config.api_key, "<redacted>")
         return IO.NodeOutput(out, ui={"text": (out,)})
 

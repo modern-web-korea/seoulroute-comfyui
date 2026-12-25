@@ -20,7 +20,7 @@ from typing import Any
 
 import aiohttp
 
-from .config import Config
+from .config import MODEL_ID, Config
 from .errors import SeoulRouteError
 
 JOB_ID = re.compile(r"^vj_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
@@ -38,9 +38,10 @@ RETRY_AFTER_MAX = 30
 POLL_FAILURES_MAX = 6  # 상태 조회가 연달아 이만큼 실패하면 마지막 오류를 알립니다
 USER_AGENT = "seoulroute-comfyui/0.1.0"
 
-STATUSES = {"queued", "running", "succeeded", "failed", "cancelled"}
+STATUSES = {"submitting", "reconciling", "queued", "running", "succeeded", "failed", "cancelled"}
 FINISHED = {"succeeded", "failed", "cancelled"}
-JOB_ERRORS = {"media_failed", "outcome_unknown", "upstream_rejected", "storage_failed", "result_expired", "payload_missing"}
+JOB_ERRORS = {"media_failed", "outcome_unknown", "upstream_rejected", "storage_failed", "result_expired", "payload_missing",
+              "upstream_busy", "queue_cancelled_by_operator", "queue_cancelled", "event_closed", "event_key_inactive"}
 
 # 거절 안내(seoulroute 블록)에서 보여 줄 수 있는 값입니다(contracts event-video.ts UpstreamRejectionNotice).
 REJECTIONS = {"content_policy", "invalid_request", "unsupported_parameter", "other"}
@@ -52,10 +53,13 @@ FIELD_MAX = 40
 # 서버 오류 코드 → 노드 문구 코드. 계약(public-api.json, event-video.ts)에 있는 코드만 둡니다.
 _CODE_MAP = {
     "unauthenticated": "unauthenticated",
-    "event_key_inactive": "unauthenticated",
+    "event_key_inactive": "event_key_inactive",
     "forbidden": "forbidden",
-    "event_closed": "forbidden",
-    "model_not_allowed": "forbidden",
+    "event_closed": "event_closed",
+    "event_not_started": "event_not_started",
+    "media_queue_full": "media_queue_full",
+    "idempotency_retry_limit": "retry_limit",
+    "model_not_allowed": "model_not_allowed",
     "event_key_on_hold": "forbidden",
     "event_on_hold": "forbidden",
     "organization_suspended": "forbidden",
@@ -74,10 +78,10 @@ _CODE_MAP = {
     "media_upstream_rejected": "media_upstream_rejected",
     "media_intake_paused": "media_intake_paused",
     "limit_exceeded": "limit_exceeded",
-    "event_limit_exceeded": "limit_exceeded",
+    "event_limit_exceeded": "event_limit_exceeded",
     "event_budget_exceeded": "limit_exceeded",
     "event_capacity_exceeded": "limit_exceeded",
-    "insufficient_balance": "limit_exceeded",
+    "insufficient_balance": "insufficient_balance",
 }
 KNOWN_CODES = frozenset(_CODE_MAP) | {"media_unavailable", "metering_unavailable", "upstream_capacity_wall",
                                       "configuration_pending", "media_kind_unavailable", "outcome_unknown"}
@@ -143,7 +147,13 @@ def map_error(status: int, body: Any, *, scope: str = "create", job_id: str | No
         mapped = "server_error"
     else:
         mapped = "unexpected_response"
-    if scope == "job" and mapped == "forbidden":
+    if status == 409 and code == "idempotency_conflict":
+        reason = body["error"].get("reason")
+        if reason in ("request_mismatch", "retry_limit"):
+            mapped = reason
+    if scope == "download" and mapped in ("media_unavailable", "server_error"):
+        mapped = "result_unavailable"
+    if scope in ("job", "download") and mapped == "forbidden":
         mapped = "job_forbidden"
     detail = _rejection_detail(body) if code == "media_upstream_rejected" else None
     err = SeoulRouteError(mapped, status=status, job_id=job_id, detail=detail)
@@ -374,7 +384,7 @@ class SeoulRouteClient:
                         parsed = json.loads(raw) if raw else None
                     except ValueError:
                         parsed = None
-                    raise map_error(resp.status, parsed, scope="job", job_id=job_id)
+                    raise map_error(resp.status, parsed, scope="download", job_id=job_id)
                 if (resp.content_type or "").lower() != "video/mp4":
                     raise SeoulRouteError("unexpected_response", status=resp.status, job_id=job_id)
                 expected = resp.content_length
@@ -424,6 +434,17 @@ class SeoulRouteClient:
                 part.unlink(missing_ok=True)
             except OSError:
                 pass
+
+    async def general_models(self) -> list[str]:
+        """콘솔 키를 확인하고 일반 중계 모델 ID만 읽습니다. 동영상 권한과는 별개입니다."""
+        status, reply, _ = await self._json("GET", "/v1/models", TIMEOUT_REQUEST)
+        if status != 200:
+            raise map_error(status, reply)
+        data = reply.get("data") if isinstance(reply, dict) else None
+        if not isinstance(data, list):
+            raise SeoulRouteError("unexpected_response", status=status)
+        return [m["id"] for m in data if isinstance(m, dict) and isinstance(m.get("id"), str)
+                and MODEL_ID.fullmatch(m["id"]) and self.config.api_key not in m["id"]]
 
     async def video_models(self) -> list[dict]:
         """행사 키의 모델 조건(GET /v1/video/models)입니다. 일반 키에는 없는 경로라 빈 목록을 돌려줍니다."""

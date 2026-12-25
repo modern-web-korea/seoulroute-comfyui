@@ -101,6 +101,76 @@ class ServerCase(unittest.IsolatedAsyncioTestCase):
         await self.runner.cleanup()
 
 class ClientTest(ServerCase):
+    def test_result_host_failure_points_to_fetch(self):
+        err = client_mod.map_error(503, {"error": {"code": "media_unavailable", "message": EVENT_KEY}},
+                                   scope="download", job_id=JOB)
+        self.assertIn("Fetch", str(err))
+        self.assertIn(JOB, str(err))
+        self.assertNotIn(EVENT_KEY, str(err))
+
+    async def test_general_models_checks_credentials_and_filters_ids(self):
+        from unittest.mock import AsyncMock
+        self.client._json = AsyncMock(return_value=(401, {"error": {"code": "invalid_api_key"}}, None))
+        with self.assertRaises(SeoulRouteError) as ctx:
+            await self.client.general_models()
+        self.assertEqual(ctx.exception.code, "unauthenticated")
+        self.client._json.assert_awaited_once_with("GET", "/v1/models", client_mod.TIMEOUT_REQUEST)
+        self.client._json.return_value = (200, {"data": [{"id": "m"}, None, {"id": EVENT_KEY}, {"id": "<html>"}]}, None)
+        self.assertEqual(await self.client.general_models(), ["m"])
+
+    async def test_no_retry_on_queue_full_or_mismatch(self):
+        for status, code, reason, mapped in [
+            (429, "media_queue_full", None, "media_queue_full"),
+            (409, "idempotency_conflict", "request_mismatch", "request_mismatch"),
+            (409, "idempotency_conflict", "retry_limit", "retry_limit"),
+            (409, "idempotency_retry_limit", None, "retry_limit"),
+            (402, "insufficient_balance", None, "insufficient_balance"),
+            (402, "event_limit_exceeded", None, "event_limit_exceeded"),
+            (403, "model_not_allowed", None, "model_not_allowed"),
+        ]:
+            with self.subTest(code=code, reason=reason):
+                self.server.requests.clear()
+                self.server.create_replies = [(status, {"error": {"code": code, "reason": reason}})]
+                with self.assertRaises(SeoulRouteError) as ctx:
+                    await self.client.create(self.body, "comfyui:queue")
+                self.assertEqual(ctx.exception.code, mapped)
+                self.assertEqual(len(self.server.requests), 1)
+
+    async def test_event_in_progress_states_and_replayed(self):
+        from seoulroute_nodes.flow import Hooks, generate
+        self.server.create_replies = [(202, {"id": JOB, "replayed": True})]
+        self.server.statuses = ["submitting", "reconciling", "succeeded"]
+        with tempfile.TemporaryDirectory() as tmp:
+            res = await generate(self.client, self.body, log_dir=Path(tmp), timeout=2,
+                                 dest=Path(tmp) / "test.mp4", hooks=Hooks())
+            self.assertTrue(res.resumed)
+            self.assertEqual(len(self.server.requests), 1)
+
+    async def test_expired_or_uncertain_job_does_not_submit_again(self):
+        from unittest.mock import AsyncMock
+        from seoulroute_nodes.flow import Hooks, generate
+        for code, expected in [("result_expired", "result_expired"), ("storage_failed", "storage_failed"),
+                               ("unknown", "job_outcome_unknown"), (None, "job_outcome_unknown")]:
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as tmp:
+                self.server.requests.clear()
+                self.client.wait = AsyncMock(return_value={"status": "failed", "error_code": code})
+                for _ in range(2):
+                    with self.assertRaises(SeoulRouteError) as ctx:
+                        await generate(self.client, self.body, log_dir=Path(tmp), timeout=2,
+                                       dest=Path(tmp) / "test.mp4", hooks=Hooks())
+                    self.assertEqual(ctx.exception.code, expected)
+                self.assertEqual(len(self.server.requests), 1)
+
+    def test_provisional_and_unavailable_usage(self):
+        from seoulroute_nodes.display import describe_usage
+        lines = describe_usage({"usage": {"state": "provisional", "amount": "12.25"},
+                                "usage_remaining": None, "has_unsettled_usage": True})
+        self.assertIn("12.25 KRW (잠정 / provisional)", lines[1])
+        self.assertIn("unknown", lines[2])
+        self.assertIn("unsettled", lines[3])
+        lines = describe_usage({"usage": {"state": "unavailable", "amount": "0"}})
+        self.assertNotIn("0 KRW", "\n".join(lines))
+
     async def test_create_retries_with_same_key_and_body(self):
         self.server.create_replies = [(500, {"error": {"code": "server_error", "message": "x"}}), (202, None)]
         accepted = await self.client.create(self.body, "comfyui:k1")
@@ -952,7 +1022,10 @@ class OutputTest(unittest.TestCase):
         self.assertNotIn("<script>", line)
         self.assertEqual(describe_usage({"limit": "100", "usage_remaining": EVENT_KEY, "usage_pending": True,
                                          "usage_updated_at": "2026-11-26T12:00:00+09:00"}),
-                         ["limit: 100", "usage_updated_at: 2026-11-26T12:00:00+09:00"])
+                         ["한도 / limit: 100 KRW", "사용액 / usage: 미확인 / unknown",
+                          "남은 한도 / usage_remaining: 미확인 / unknown",
+                          "미반영 요청이 있어 사용액이 늘어날 수 있습니다. Pending requests may increase usage.",
+                          "usage_updated_at: 2026-11-26T12:00:00+09:00"])
 
     def test_origin_edge_cases(self):
         self.assertEqual(parse_api_origin("https://example.com:443"), "https://example.com")

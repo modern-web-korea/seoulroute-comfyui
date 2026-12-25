@@ -24,13 +24,77 @@ MESSAGES: dict[str, tuple[str, str]] = {
         "Could not read ComfyUI/user/seoulroute/config.json. Check that it is valid JSON.",
     ),
     # 서버 응답
+    "payload_missing": (
+        "서버에서 파일을 처리하지 못했습니다. 새 작업을 만들기 전에 작업 ID로 운영자에게 문의하세요.",
+        "The server could not process the file. Contact support with the job ID before creating another job.",
+    ),
+    "storage_failed": (
+        "서버에서 파일을 처리하지 못했습니다. 새 작업을 만들기 전에 작업 ID로 운영자에게 문의하세요.",
+        "The server could not process the file. Contact support with the job ID before creating another job.",
+    ),
+    "result_expired": (
+        "결과를 받을 수 있는 기간이 지났습니다. 새 영상은 비용이 들 수 있습니다.",
+        "The result has expired. Generating a new video may incur a charge.",
+    ),
+    "upstream_rejected": (
+        "생성 서비스에서 요청을 거절했습니다. 입력 조건을 확인하고 문제가 계속되면 작업 ID를 운영자에게 알려 주세요.",
+        "The service rejected the request. Check the inputs. If the issue persists, give the job ID to support.",
+    ),
+    "retry_limit": (
+        "같은 입력의 재시도 한도에 도달했습니다. 새 작업을 만들기 전에 사용 내역을 확인하세요.",
+        "Retry limit reached. Check usage before creating a new job.",
+    ),
+    "request_mismatch": (
+        "앞선 작업과 요청 내용이 다릅니다. 다시 접수하지 않았습니다. 기존 작업 ID와 사용 내역을 확인하세요.",
+        "The request differs from the previous job. Nothing was resubmitted. Check the previous job ID and usage.",
+    ),
+    "queue_cancelled": (
+        "대기 중 작업이 취소됐습니다. 행사 운영진에게 작업 ID를 알려 주세요.",
+        "The queued job was cancelled. Give the job ID to the organizer.",
+    ),
+    "queue_cancelled_by_operator": (
+        "운영자가 대기열을 비워 작업이 취소됐습니다. 비용은 발생하지 않았습니다. 잠시 후 다시 실행하세요.",
+        "An operator cleared the queue. This job was not charged. Try again later.",
+    ),
+    "upstream_busy": (
+        "대기 시간 안에 영상 생성이 시작되지 않았습니다. 잠시 후 다시 실행하세요.",
+        "Video generation could not start within the queue deadline. Try again later.",
+    ),
+    "media_queue_full": (
+        "동영상 대기열이 가득 차 접수하지 않았습니다. 비용은 발생하지 않았습니다. 잠시 후 다시 실행하세요.",
+        "The video queue is full. No job was accepted or charged. Try again later.",
+    ),
+    "event_limit_exceeded": (
+        "행사 키의 한도에 도달했습니다. SeoulRoute Usage & Models에서 남은 한도를 확인하고 운영진에게 문의하세요.",
+        "Event key limit reached. Check Usage & Models and contact the organizer.",
+    ),
+    "insufficient_balance": (
+        "잔액이 부족합니다. 행사 운영진이나 기관 관리자에게 잔액을 확인해 주세요.",
+        "Insufficient balance. Contact the organizer or organization administrator.",
+    ),
+    "model_not_allowed": (
+        "이 키로 쓸 수 없는 모델입니다. 행사 키는 SeoulRoute Usage & Models에서 영상 모델을 확인하세요. 콘솔 키는 관리자에게 권한을 확인하세요.",
+        "This model is unavailable for this key. Check Usage & Models for event keys or ask your administrator for console keys.",
+    ),
+    "event_key_inactive": (
+        "행사 키가 활성 상태가 아닙니다. 포털에서 수령 상태를 확인하고 운영진에게 문의하세요.",
+        "This event key is inactive. Check the portal or contact the organizer.",
+    ),
+    "event_not_started": (
+        "행사 시작 후 다시 실행하세요.",
+        "Run again after the event starts.",
+    ),
+    "event_closed": (
+        "행사가 끝났습니다. 운영진에게 다음 이용 일정을 확인하세요.",
+        "The event has ended. Ask the organizer about access.",
+    ),
     "unauthenticated": (
-        "API 키 인증에 실패했습니다. 사용 중인 API 키의 상태를 확인해 주세요.",
-        "API key authentication failed. Check the status of the API key you are using.",
+        "API 키 인증에 실패했습니다. 행사 키는 포털에서, 콘솔 키는 콘솔에서 상태를 확인하세요. 키와 API 주소가 같은 환경인지 확인한 뒤 ComfyUI를 다시 시작하세요.",
+        "Authentication failed. Check the key in the portal or console, match the API address to its environment, then restart ComfyUI.",
     ),
     "forbidden": (
-        "요청한 모델이나 작업을 실행할 권한이 없습니다. 모델 이름과 작업 내용을 확인해 주세요.",
-        "You do not have permission to run the requested model or job. Check the model name and the job details.",
+        "이 키에 영상 사용 권한이 없을 수 있습니다. 기관 관리자에게 키의 영상 권한과 허용 모델을 확인해 주세요.",
+        "Ask the organization administrator to check video access and allowed models for this key.",
     ),
     "media_not_for_sale": (
         "이 모델과 조건은 아직 판매 가격이 없어 만들 수 없습니다. 비용은 나가지 않았습니다.",
@@ -57,8 +121,8 @@ MESSAGES: dict[str, tuple[str, str]] = {
         "The same request is still being processed. Run again shortly without changing the inputs; the node reuses the same idempotency key.",
     ),
     "not_found": (
-        "작업을 찾을 수 없거나 결과가 없습니다. 작업 ID를 확인해 주세요. 결과는 7일 동안만 보관합니다.",
-        "The job or its result was not found. Check the job ID. Results are kept for 7 days.",
+        "작업을 찾을 수 없거나 결과가 없습니다. 작업 ID와 결과 만료 여부를 확인하세요. 새로 만들면 비용이 들 수 있습니다.",
+        "The job or its result was not found. Check the job ID and whether the result expired. A new generation may incur a charge.",
     ),
     "job_forbidden": (
         "작업을 찾을 수 없거나 이 API 키로 볼 수 없는 작업입니다. 작업 ID와 API 키를 확인해 주세요.",
@@ -77,8 +141,8 @@ MESSAGES: dict[str, tuple[str, str]] = {
         "Too many requests in a short time, or the limit is nearly used up. Run again shortly.",
     ),
     "media_upstream_rejected": (
-        "모델이 요청을 실행하지 않고 거절했습니다. 프롬프트나 설정을 바꿔 다시 실행해 주세요. 사용액은 운영진 확인 뒤 정리됩니다.",
-        "The model rejected the request without running it. Change the prompt or settings and run again. Any usage is settled after operator review.",
+        "생성 서비스가 요청을 거절했습니다. 입력 조건을 확인하세요. 사용액은 운영진 확인 뒤 정리됩니다.",
+        "The service rejected the request. Check the input requirements. Any usage is settled after operator review.",
     ),
     "media_intake_paused": (
         "점검이나 장애로 지금은 새 동영상 접수를 멈췄습니다. 비용은 나가지 않았습니다. 이미 접수한 작업은 Fetch 노드로 받을 수 있습니다.",
@@ -133,6 +197,10 @@ MESSAGES: dict[str, tuple[str, str]] = {
         "실행을 멈췄습니다. 이미 접수된 작업은 취소되지 않았으니, 입력을 바꾸지 않고 다시 실행하거나 SeoulRoute Video (Fetch) 노드에 작업 ID를 넣어 결과를 받을 수 있습니다.",
         "The run was interrupted. A job that was already accepted is not cancelled; run again without changing the inputs, or put its job ID in the SeoulRoute Video (Fetch) node, to get the result.",
     ),
+    "result_unavailable": (
+        "영상은 완성됐지만 결과를 받지 못했습니다. 새로 만들지 말고 아래 작업 ID로 SeoulRoute Video (Fetch)를 실행하세요. 계속 실패하면 운영자에게 문의하세요.",
+        "The video is ready but could not be downloaded. Use SeoulRoute Video (Fetch) with the job ID below. Contact support if it keeps failing.",
+    ),
     "download_incomplete": (
         "결과 파일을 끝까지 받지 못했습니다. Fetch 노드로 다시 받아 주세요.",
         "The result file was not fully downloaded. Fetch it again with the Fetch node.",
@@ -183,8 +251,8 @@ MESSAGES: dict[str, tuple[str, str]] = {
         "The model and inputs do not match. Use t2v without images, i2v with first_frame and r2v with reference_images.",
     ),
     "usage_general_key": (
-        "콘솔 API 키로는 잔액을 조회할 수 없습니다. 잔액과 사용액은 콘솔에서 확인해 주세요.",
-        "Balance cannot be read with a console API key. Check balance and usage in the console.",
+        "일반 모델 목록입니다. 동영상 권한과 허용 모델은 기관 관리자에게, 잔액과 사용액은 콘솔에서 확인하세요.",
+        "This general model list does not confirm video access. Ask your administrator about video models and check usage in the console.",
     ),
 }
 

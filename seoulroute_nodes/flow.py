@@ -16,6 +16,7 @@ from .errors import SeoulRouteError
 # 접수 전에 확정된 거절입니다. 서버가 보낸 원래 오류 코드가 이 목록에 있을 때만 기록을 닫고,
 # 같은 입력이면 새 키로 접수합니다. HTTP 상태로 추정한 코드로는 닫지 않습니다.
 DEFINITE_SERVER_CODES = {
+    "media_queue_full", "media_intake_paused", "event_not_started",
     "unauthenticated", "event_key_inactive", "forbidden", "event_closed", "model_not_allowed", "event_key_on_hold",
     "event_on_hold", "organization_suspended", "media_not_for_sale", "media_model_unavailable",
     "invalid_media_input", "invalid_input", "request_too_large", "unsupported_media_type", "limit_exceeded",
@@ -24,7 +25,8 @@ DEFINITE_SERVER_CODES = {
 }
 # 서버가 작업을 실패로 끝냈고 다시 만들어도 되는 경우만 기록을 닫습니다. 결과 불명·취소·결과 없음은
 # 비용이 잡혔을 수 있어 닫지 않습니다(같은 입력이면 같은 결과를 보여 주고, 새로 만들려면 seed를 바꿈).
-FINAL_JOB_FAILURES = {"job_failed"}
+FINAL_JOB_FAILURES = {"job_failed", "upstream_busy", "queue_cancelled_by_operator", "queue_cancelled",
+                      "upstream_rejected"}
 
 
 @dataclass
@@ -51,7 +53,10 @@ async def wait_and_download(client: SeoulRouteClient, job_id: str, *, timeout: f
     status = task["status"]
     code = task.get("error_code")
     if status == "failed":
-        raise SeoulRouteError("job_outcome_unknown" if code == "outcome_unknown" else "job_failed",
+        if code in FINAL_JOB_FAILURES or code in ("result_expired", "storage_failed", "payload_missing",
+                                                    "event_closed", "event_key_inactive"):
+            raise SeoulRouteError(code, job_id=job_id)
+        raise SeoulRouteError("job_outcome_unknown" if code in ("outcome_unknown", "unknown", None) else "job_failed",
                               job_id=job_id, detail=f"error: {code}" if code else None)
     if status == "cancelled":
         raise SeoulRouteError("job_cancelled", job_id=job_id)
@@ -138,6 +143,7 @@ async def generate(client: SeoulRouteClient, body: dict, *, log_dir: Path | None
                 await _record(directory, "rejected", idempotency_key=key, body_hash=digest, code=err.server_code)
             raise
         job_id = accepted["id"]
+        resumed = resumed or accepted.get("replayed") is True
         await _record(directory, "accepted", idempotency_key=key, body_hash=digest, job_id=job_id, model=model)
     else:
         hooks.progress(f"SeoulRoute: resuming the accepted job\njob_id: {job_id}")
