@@ -32,6 +32,8 @@ TIMEOUT_REQUEST = 30
 TIMEOUT_CREATE = 120
 TIMEOUT_DOWNLOAD = 15 * 60
 DOWNLOAD_IDLE = 60  # 본문이 이 시간 동안 한 바이트도 오지 않으면 멈춥니다
+DOWNLOAD_BACKOFF = (1, 2, 4)
+DOWNLOAD_RETRY_STATUSES = {429, 503}
 CREATE_ATTEMPTS = 4
 RETRY_BACKOFF = (2, 5, 10)
 RETRY_AFTER_MAX = 30
@@ -60,9 +62,9 @@ _CODE_MAP = {
     "media_queue_full": "media_queue_full",
     "idempotency_retry_limit": "retry_limit",
     "model_not_allowed": "model_not_allowed",
-    "event_key_on_hold": "forbidden",
-    "event_on_hold": "forbidden",
-    "organization_suspended": "forbidden",
+    "event_key_on_hold": "event_key_on_hold",
+    "event_on_hold": "event_on_hold",
+    "organization_suspended": "organization_suspended",
     "media_not_for_sale": "media_not_for_sale",
     "media_model_unavailable": "media_model_unavailable",
     "invalid_media_input": "invalid_media_input",
@@ -151,8 +153,12 @@ def map_error(status: int, body: Any, *, scope: str = "create", job_id: str | No
         reason = body["error"].get("reason")
         if reason in ("request_mismatch", "retry_limit"):
             mapped = reason
-    if scope == "download" and mapped in ("media_unavailable", "server_error"):
+    if scope == "download" and (status in DOWNLOAD_RETRY_STATUSES or mapped in ("media_unavailable", "server_error")):
         mapped = "result_unavailable"
+    if scope == "video_models" and code == "configuration_pending":
+        mapped = code
+    if scope == "general_models" and mapped in ("forbidden", "not_found", "model_not_allowed"):
+        mapped = "general_models_unavailable"
     if scope in ("job", "download") and mapped == "forbidden":
         mapped = "job_forbidden"
     detail = _rejection_detail(body) if code == "media_upstream_rejected" else None
@@ -370,6 +376,22 @@ class SeoulRouteClient:
         if asset_id is not None and not (isinstance(asset_id, str) and ASSET_ID.fullmatch(asset_id)):
             raise SeoulRouteError("unexpected_response", job_id=job_id)
         path = f"/v1/video/generations/{job_id}/content" + (f"/{asset_id}" if asset_id else "")
+        delays = iter(DOWNLOAD_BACKOFF)
+        while True:
+            if interrupted():
+                raise SeoulRouteError("interrupted", job_id=job_id)
+            try:
+                return await self._download_once(job_id, path, dest, interrupted)
+            except SeoulRouteError as err:
+                delay = next(delays, None)
+                if err.status not in DOWNLOAD_RETRY_STATUSES or delay is None:
+                    raise
+            try:
+                await interruptible_sleep(delay, interrupted)
+            except SeoulRouteError as err:
+                raise SeoulRouteError("interrupted", job_id=job_id) from err
+
+    async def _download_once(self, job_id: str, path: str, dest: Path, interrupted: Interrupted) -> int:
         part = dest.with_name(dest.name + ".part")
         try:
             async with self.session.get(self._url(path),
@@ -378,6 +400,8 @@ class SeoulRouteClient:
                                         timeout=aiohttp.ClientTimeout(total=TIMEOUT_DOWNLOAD)) as resp:
                 if 300 <= resp.status < 400:
                     raise SeoulRouteError("redirect_refused", status=resp.status, job_id=job_id)
+                if resp.status in DOWNLOAD_RETRY_STATUSES:
+                    raise map_error(resp.status, None, scope="download", job_id=job_id)
                 if resp.status != 200:
                     raw = await read_limited(resp, JSON_LIMIT)
                     try:
@@ -439,7 +463,7 @@ class SeoulRouteClient:
         """콘솔 키를 확인하고 일반 중계 모델 ID만 읽습니다. 동영상 권한과는 별개입니다."""
         status, reply, _ = await self._json("GET", "/v1/models", TIMEOUT_REQUEST)
         if status != 200:
-            raise map_error(status, reply)
+            raise map_error(status, reply, scope="general_models")
         data = reply.get("data") if isinstance(reply, dict) else None
         if not isinstance(data, list):
             raise SeoulRouteError("unexpected_response", status=status)
@@ -452,7 +476,7 @@ class SeoulRouteClient:
             return []
         status, reply, _ = await self._json("GET", "/v1/video/models", TIMEOUT_REQUEST)
         if status != 200:
-            raise map_error(status, reply)
+            raise map_error(status, reply, scope="video_models")
         data = reply.get("data") if isinstance(reply, dict) else None
         if not isinstance(data, list):
             raise SeoulRouteError("unexpected_response", status=status)

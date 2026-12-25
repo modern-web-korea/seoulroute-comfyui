@@ -140,7 +140,12 @@ class SeoulRouteVideoGenerate(IO.ComfyNode):
             if find_previous(client, body, config.config_dir) is None:
                 capability = None
                 if config.mode == "event":
-                    catalog = await client.video_models()
+                    try:
+                        catalog = await client.video_models()
+                    except SeoulRouteError as err:
+                        raise SeoulRouteError(err.code, status=err.status, detail=text("catalog_not_submitted")) from err
+                    if not catalog:
+                        raise SeoulRouteError("configuration_pending", detail=text("catalog_not_submitted"))
                     capability = next((m for m in catalog if m["id"] == model), None)
                     if capability is None:
                         raise SeoulRouteError("model_not_allowed")

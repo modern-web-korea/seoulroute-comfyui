@@ -10,7 +10,7 @@
 |---|---|
 | **SeoulRoute Video** | 텍스트로 영상 만들기(t2v), 첫 장면 이미지로 만들기(i2v, `first_frame`), 참고 이미지로 만들기(r2v, `reference_images`). 접수하고 기다린 뒤 결과를 받아 `video`·`job_id`·`info`로 내보냅니다 |
 | **SeoulRoute Video (Fetch)** | 이미 접수된 작업의 결과를 `job_id`로 받습니다. 새 작업을 만들지 않습니다 |
-| **SeoulRoute Usage & Models** | 남은 한도(행사 키)와 이 키로 쓸 수 있는 모델·설정을 보여 줍니다. 비용이 들지 않습니다 |
+| **SeoulRoute Usage & Models** | 행사 키로는 남은 한도와 영상 모델·설정을, 콘솔 키로는 일반 모델 목록을 보여 줍니다. 조회는 무료입니다. |
 
 예제 워크플로우는 [`example_workflows/`](example_workflows)에 있고 ComfyUI 템플릿 목록에도 나옵니다.
 
@@ -67,9 +67,20 @@ ComfyUI 0.31.0 이상이 필요합니다.
 
 모델 목록은 `happyhorse-1.1-t2v`, `happyhorse-1.1-i2v`, `wan3.0-video`로 시작합니다. 키마다 쓸 수 있는 모델과 길이·해상도·비율·이미지 조건은 서버가 정합니다. 행사 키라면 **SeoulRoute Usage & Models**가 보여 줍니다. 다른 모델을 쓸 수 있다고 안내받으면 `config.json`의 `"models"`에 모델 ID를 더합니다.
 
+콘솔 키로 조회한 일반 모델 목록만으로는 영상 사용 권한을 알 수 없습니다. 영상 권한과 허용 모델은 기관 관리자에게, 잔액과 사용액은 콘솔에서 확인하세요.
+
 ## 오류
 
-오류는 한국어·영어 문구와 짧은 코드로 보여 줍니다. 예를 들어 `limit_exceeded`(한도나 잔액 부족), `media_upstream_rejected`(모델이 프롬프트나 설정을 거절), `media_intake_paused`(점검 중이며 비용 없음), `wait_timeout`(Fetch 노드로 이어 받기)이 있습니다.
+오류는 한국어·영어 문구와 짧은 코드로 보여 줍니다.
+
+| 코드 | 확인할 내용 |
+|---|---|
+| `limit_exceeded` | 이용 한도와 진행 중인 작업 수를 확인하세요. |
+| `event_limit_exceeded` | 행사 키 한도에 도달했습니다. **SeoulRoute Usage & Models**에서 남은 한도를 확인하세요. |
+| `insufficient_balance` | 잔액이 부족합니다. 운영진이나 기관 관리자에게 문의하세요. |
+| `media_upstream_rejected` | 프롬프트나 설정이 거절되었습니다. 입력 조건을 확인하세요. |
+| `media_intake_paused` | 새 접수가 일시 중지됐습니다. 이번 요청에는 비용이 들지 않습니다. |
+| `wait_timeout` · `result_unavailable` | 작업 ID를 **SeoulRoute Video (Fetch)**에 넣어 결과를 이어 받으세요. |
 
 ## 개발
 
@@ -78,6 +89,7 @@ python -m unittest discover -s tests
 ```
 
 시험은 가짜 API 서버로 돌아가며 ComfyUI나 키가 필요 없습니다.
+계정 위젯은 Node.js 22.15 이상에서 `node --test tests/account.test.mjs`로 따로 시험합니다.
 
 ## 라이선스
 

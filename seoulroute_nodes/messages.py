@@ -25,12 +25,12 @@ MESSAGES: dict[str, tuple[str, str]] = {
     ),
     # 서버 응답
     "payload_missing": (
-        "서버에서 파일을 처리하지 못했습니다. 새 작업을 만들기 전에 작업 ID로 운영자에게 문의하세요.",
-        "The server could not process the file. Contact support with the job ID before creating another job.",
+        "서버에서 입력 파일을 찾지 못해 영상 생성을 시작하지 않았습니다. 비용은 발생하지 않았습니다. 다시 실행해 주세요.",
+        "The server could not find the input file. Generation did not start and you were not charged. Run again.",
     ),
     "storage_failed": (
-        "서버에서 파일을 처리하지 못했습니다. 새 작업을 만들기 전에 작업 ID로 운영자에게 문의하세요.",
-        "The server could not process the file. Contact support with the job ID before creating another job.",
+        "서버에서 파일을 처리하지 못했습니다. 먼저 작업 ID로 운영자에게 문의하세요. 새 유료 작업을 만들려면 SeoulRoute Video에서 seed를 바꾸세요.",
+        "The server could not process the file. Contact support with the job ID first. To start a new paid job, change the seed in SeoulRoute Video.",
     ),
     "result_expired": (
         "결과를 받을 수 있는 기간이 지났습니다. 새 영상은 비용이 들 수 있습니다.",
@@ -88,6 +88,30 @@ MESSAGES: dict[str, tuple[str, str]] = {
         "행사가 끝났습니다. 운영진에게 다음 이용 일정을 확인하세요.",
         "The event has ended. Ask the organizer about access.",
     ),
+    "event_key_on_hold": (
+        "행사 키 사용이 보류되었습니다. 운영진에게 문의하세요. 이미 접수된 작업은 보류가 풀린 뒤 같은 입력으로 이어 받으세요.",
+        "This event key is on hold. Contact the organizer. Once the hold is lifted, resume any accepted job with the same inputs.",
+    ),
+    "event_on_hold": (
+        "행사가 일시 보류되었습니다. 운영진에게 문의하세요. 이미 접수된 작업은 행사 재개 후 같은 입력으로 이어 받으세요.",
+        "The event is on hold. Contact the organizer. When the event resumes, use the same inputs to resume any accepted job.",
+    ),
+    "organization_suspended": (
+        "기관의 서비스 이용이 정지되었습니다. 기관 관리자에게 문의하세요.",
+        "Service has been suspended for this organization. Contact your organization administrator.",
+    ),
+    "catalog_not_submitted": (
+        "행사 모델 목록을 확인할 수 없어 새 작업을 접수하지 않았습니다.",
+        "No new job was submitted because the event model list was unavailable.",
+    ),
+    "configuration_pending": (
+        "행사 모델 설정을 준비 중입니다. 잠시 뒤 다시 실행하세요.",
+        "The event model settings are being prepared. Try again shortly.",
+    ),
+    "general_models_unavailable": (
+        "일반 모델 목록을 볼 수 없습니다. API 주소와 일반 모델 조회 권한을 기관 관리자에게 확인하세요.",
+        "The general model list is unavailable. Ask your administrator to check the API address and access to the list.",
+    ),
     "unauthenticated": (
         "API 키 인증에 실패했습니다. 행사 키는 포털에서, 콘솔 키는 콘솔에서 상태를 확인하세요. 키와 API 주소가 같은 환경인지 확인한 뒤 ComfyUI를 다시 시작하세요.",
         "Authentication failed. Check the key in the portal or console, match the API address to its environment, then restart ComfyUI.",
@@ -105,8 +129,8 @@ MESSAGES: dict[str, tuple[str, str]] = {
         "This model is closed right now. Pick another model. Nothing was charged.",
     ),
     "limit_exceeded": (
-        "한도에 걸려 접수하지 않았습니다. 월 한도, 키 한도, 동시에 진행 중인 작업 수, 잔액 가운데 하나입니다. 진행 중인 작업과 잔액을 확인해 주세요.",
-        "Not accepted because a limit was reached: the monthly limit, the key limit, the number of jobs running at once, or the balance. Check running jobs and your balance.",
+        "이용 한도에 도달해 접수하지 않았습니다. 월 한도, 키나 행사의 한도, 진행 중인 작업 수를 확인하세요.",
+        "The job was not accepted. Check the monthly limit, key or event limits and the number of jobs running at once.",
     ),
     "invalid_media_input": (
         "동영상 요청의 입력값이 모델 조건에 맞지 않습니다. 비용은 나가지 않았습니다. 길이·해상도·비율·이미지를 확인해 주세요.",
@@ -186,8 +210,8 @@ MESSAGES: dict[str, tuple[str, str]] = {
         "The job outcome could not be confirmed and usage may have been recorded. Send the job ID to the operator.",
     ),
     "job_cancelled": (
-        "취소된 작업이라 결과를 받을 수 없습니다.",
-        "The job was cancelled, so there is no result.",
+        "취소된 작업이라 결과를 받을 수 없습니다. 새 유료 작업을 만들려면 SeoulRoute Video에서 seed를 바꾸세요.",
+        "The job was cancelled, so there is no result. To start a new paid job, change the seed in SeoulRoute Video.",
     ),
     "wait_timeout": (
         "정한 시간 안에 끝나지 않아 기다리기를 멈췄습니다. 작업은 계속 진행됩니다. 입력을 바꾸지 않고 다시 실행하거나 SeoulRoute Video (Fetch) 노드에 작업 ID를 넣으면 새 비용 없이 결과를 받습니다.",

@@ -21,7 +21,7 @@ app.registerExtension({
         area.readOnly = true
         area.setAttribute("aria-label", "SeoulRoute Usage & Models")
         area.style.cssText = "width:100%;height:100%;resize:none;box-sizing:border-box;padding:8px"
-        this.addDOMWidget("usage", "customtext", area, { serialize: false })
+        this.addDOMWidget("usage", "seoulroute_usage", area, { serialize: false })
         displays.set(this, area)
         this.setSize([Math.max(this.size[0], 440), Math.max(this.size[1], 360)])
       }

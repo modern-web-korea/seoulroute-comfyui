@@ -10,7 +10,7 @@ Create videos in ComfyUI with a SeoulRoute API key. No local GPU or model downlo
 |---|---|
 | **SeoulRoute Video** | Text-to-video, image-to-video (`first_frame`) and reference-to-video (`reference_images`). Submits the job, waits, downloads the result and outputs `video`, `job_id` and `info`. |
 | **SeoulRoute Video (Fetch)** | Gets the result of a job that was already accepted, by `job_id`. Does not create a new job. |
-| **SeoulRoute Usage & Models** | Shows the remaining limit (event keys) and the models and settings your key can use. Free. |
+| **SeoulRoute Usage & Models** | Shows the remaining limit, video models and settings for event keys, or the general model list for console keys. Free. |
 
 Example workflows are in [`example_workflows/`](example_workflows) and are also listed in ComfyUI's template browser.
 
@@ -67,9 +67,20 @@ Optional settings in `config.json`:
 
 The model list starts with `happyhorse-1.1-t2v`, `happyhorse-1.1-i2v` and `wan3.0-video`. What each key may use, and the allowed duration, resolution, ratio and images, is decided by the server; **SeoulRoute Usage & Models** shows them for event keys. Add another model ID with `"models"` in `config.json` when you are told it is available.
 
+For console keys, the general model list does not confirm video access. Ask your organization administrator about video access and allowed models. Check your balance and usage in the console.
+
 ## Errors
 
-Errors are shown in Korean and English with a short code, such as `limit_exceeded` (limit or balance reached), `media_upstream_rejected` (the model refused the prompt or settings), `media_intake_paused` (maintenance; nothing was charged) or `wait_timeout` (use the Fetch node).
+Errors are shown in Korean and English with a short code.
+
+| Code | What to check |
+|---|---|
+| `limit_exceeded` | Check your usage limits and the number of jobs running at once. |
+| `event_limit_exceeded` | Your event key has reached its limit. Check the remaining amount in **SeoulRoute Usage & Models**. |
+| `insufficient_balance` | The balance is too low. Contact the organizer or your organization administrator. |
+| `media_upstream_rejected` | The prompt or settings were rejected. Check the input requirements. |
+| `media_intake_paused` | New submissions are paused. You were not charged for this request. |
+| `wait_timeout` · `result_unavailable` | Enter the job ID in **SeoulRoute Video (Fetch)** to retrieve the result. |
 
 ## Development
 
@@ -78,6 +89,7 @@ python -m unittest discover -s tests
 ```
 
 Tests run a fake API server and do not need ComfyUI or a key.
+Run the account widget test separately with `node --test tests/account.test.mjs` (Node.js 22.15 or later).
 
 ## License
 

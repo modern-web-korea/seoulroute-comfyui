@@ -25,8 +25,12 @@ DEFINITE_SERVER_CODES = {
 }
 # 서버가 작업을 실패로 끝냈고 다시 만들어도 되는 경우만 기록을 닫습니다. 결과 불명·취소·결과 없음은
 # 비용이 잡혔을 수 있어 닫지 않습니다(같은 입력이면 같은 결과를 보여 주고, 새로 만들려면 seed를 바꿈).
-FINAL_JOB_FAILURES = {"job_failed", "upstream_busy", "queue_cancelled_by_operator", "queue_cancelled",
-                      "upstream_rejected"}
+FINAL_JOB_FAILURES = {"media_failed", "upstream_busy", "queue_cancelled_by_operator", "queue_cancelled",
+                      "upstream_rejected", "event_closed", "event_key_inactive", "payload_missing"}
+
+
+class _FinalJobFailure(SeoulRouteError):
+    """작업 자체가 실패로 끝났습니다. 같은 코드의 조회·내려받기 거절과 구분합니다."""
 
 
 @dataclass
@@ -53,11 +57,13 @@ async def wait_and_download(client: SeoulRouteClient, job_id: str, *, timeout: f
     status = task["status"]
     code = task.get("error_code")
     if status == "failed":
-        if code in FINAL_JOB_FAILURES or code in ("result_expired", "storage_failed", "payload_missing",
-                                                    "event_closed", "event_key_inactive"):
+        if code in FINAL_JOB_FAILURES:
+            if code == "media_failed":
+                raise _FinalJobFailure("job_failed", job_id=job_id, detail=f"error: {code}")
+            raise _FinalJobFailure(code, job_id=job_id)
+        if code in ("result_expired", "storage_failed"):
             raise SeoulRouteError(code, job_id=job_id)
-        raise SeoulRouteError("job_outcome_unknown" if code in ("outcome_unknown", "unknown", None) else "job_failed",
-                              job_id=job_id, detail=f"error: {code}" if code else None)
+        raise SeoulRouteError("job_outcome_unknown", job_id=job_id, detail=f"error: {code}" if code else None)
     if status == "cancelled":
         raise SeoulRouteError("job_cancelled", job_id=job_id)
     assets = task.get("asset_ids") or []
@@ -150,9 +156,8 @@ async def generate(client: SeoulRouteClient, body: dict, *, log_dir: Path | None
 
     try:
         size = await wait_and_download(client, job_id, timeout=timeout, dest=dest, hooks=hooks)
-    except SeoulRouteError as err:
-        if err.code in FINAL_JOB_FAILURES:
-            await _record(directory, "failed", idempotency_key=key, body_hash=digest, job_id=job_id, code=err.code)
+    except _FinalJobFailure as err:
+        await _record(directory, "failed", idempotency_key=key, body_hash=digest, job_id=job_id, code=err.code)
         raise
     await _record(directory, "downloaded", idempotency_key=key, body_hash=digest, job_id=job_id, bytes=size)
     hooks.progress(f"SeoulRoute: done\njob_id: {job_id}")

@@ -9,7 +9,8 @@ ComfyUI가 재시작되거나 기다리다 멈춘 뒤, 또는 캐시가 비워�
 - sent: 그 키로 POST를 보내기 시작함(이때부터 접수됐을 수 있음)
 - accepted: 작업 ID를 받음
 - downloaded: 결과를 받음(7일 동안 같은 입력이면 다시 받음)
-- rejected / failed: 이 요청이 끝남(같은 입력이면 새 키로 접수)
+- rejected: 접수 거절(동시에 보낸 요청이 접수되면 그 작업을 이어 받음)
+- failed: 작업 실패 확정(같은 입력이면 새 키로 접수)
 """
 
 from __future__ import annotations
@@ -27,7 +28,6 @@ LOCK_NAME = "jobs.lock"
 RESUME_WINDOW = 24 * 3600
 # 작업 ID를 아는 기록은 결과 보관 기간(7일) 동안, 작업 ID를 받은 시각부터 셉니다.
 RESUME_WINDOW_ACCEPTED = 7 * 24 * 3600
-CLOSED = {"failed", "rejected"}
 
 
 class JobLogError(Exception):
@@ -140,14 +140,21 @@ def find_open(directory: Path, digest: str, now: float | None = None) -> dict | 
                     continue
                 state = states.get(key)
                 if state is None:
-                    state = states[key] = {"idempotency_key": key, "sent": False, "t_reserved": t, "closed": False}
+                    state = states[key] = {"idempotency_key": key, "sent": False, "t_reserved": t, "closed": None}
+                if state["closed"] == "failed":
+                    continue
                 if key in order:
                     order.remove(key)
                 order.append(key)  # 마지막으로 기록된 키가 뒤에 옵니다
                 event = line.get("event")
-                if event in CLOSED:
-                    state["closed"] = True
+                if event == "failed":
+                    state["closed"] = event
                     continue
+                # 같은 키를 동시에 보냈다면 접수 확인이 한쪽의 거절보다 우선합니다.
+                if event == "accepted" or isinstance(line.get("job_id"), str):
+                    state["closed"] = None
+                elif event == "rejected" and "job_id" not in state:
+                    state["closed"] = event
                 if event == "sent" and not state["sent"]:
                     state["sent"], state["t_sent"] = True, t
                 if isinstance(line.get("job_id"), str) and "job_id" not in state:
