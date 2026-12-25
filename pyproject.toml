@@ -1,7 +1,7 @@
 [project]
 name = "seoulroute"
 description = "SeoulRoute API nodes for ComfyUI: text-to-video, image-to-video and reference-to-video with a SeoulRoute API key."
-version = "0.1.0"
+version = "0.2.0"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
 dependencies = []
