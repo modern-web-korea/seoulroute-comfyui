@@ -73,5 +73,5 @@ class VideoMenuTests(unittest.TestCase):
             rows = [{"t": 1000, "event": "sent"}, {"t": 1600, "event": "uncertain"}]
             Path(tmp, "jobs.jsonl").write_text("".join(
                 json.dumps({**r, "idempotency_key": "k", "body_hash": "h"}) + "\n" for r in rows), encoding="utf-8")
-            self.assertEqual(jobs.find_open(Path(tmp), "h", now=1300 + 24 * 3600)["idempotency_key"], "k")
-            self.assertIsNone(jobs.find_open(Path(tmp), "h", now=1601 + 24 * 3600))
+            self.assertEqual(jobs.find_open(Path(tmp), "h", now=1300 + jobs.RESUME_WINDOW)["idempotency_key"], "k")
+            self.assertIsNone(jobs.find_open(Path(tmp), "h", now=1601 + jobs.RESUME_WINDOW))

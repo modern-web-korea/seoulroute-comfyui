@@ -386,6 +386,7 @@ class SeoulRouteClient:
                 delay = next(delays, None)
                 if err.status not in DOWNLOAD_RETRY_STATUSES or delay is None:
                     raise
+                delay = max(delay, getattr(err, "retry_after", None) or 0)
             try:
                 await interruptible_sleep(delay, interrupted)
             except SeoulRouteError as err:
@@ -401,7 +402,9 @@ class SeoulRouteClient:
                 if 300 <= resp.status < 400:
                     raise SeoulRouteError("redirect_refused", status=resp.status, job_id=job_id)
                 if resp.status in DOWNLOAD_RETRY_STATUSES:
-                    raise map_error(resp.status, None, scope="download", job_id=job_id)
+                    err = map_error(resp.status, None, scope="download", job_id=job_id)
+                    err.retry_after = _retry_after(resp.headers)
+                    raise err
                 if resp.status != 200:
                     raw = await read_limited(resp, JSON_LIMIT)
                     try:

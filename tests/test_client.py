@@ -46,6 +46,7 @@ class FakeServer:
         self.before_reply = None
         self.job_replies = []
         self.download_errors = []
+        self.download_headers = {}
         self.downloads = []
         self.catalog_reply = None
         self.catalog_queries = 0
@@ -82,7 +83,7 @@ class FakeServer:
         self.downloads.append(request.path)
         if self.download_errors:
             status, code = self.download_errors.pop(0)
-            return web.json_response({"error": {"code": code}}, status=status)
+            return web.json_response({"error": {"code": code}}, status=status, headers=self.download_headers)
         return web.Response(body=MP4, content_type="video/mp4")
 
     async def models(self, request):
@@ -705,6 +706,16 @@ class FlowTest(ServerCase):
         self.assertEqual(result.path.read_bytes(), MP4)
         self.assertEqual(len(self.server.requests), 1)
 
+    async def test_download_waits_as_long_as_server_asks(self):
+        self.server.statuses = ["succeeded"]
+        for header, waits in [("10", [10, 10]), ("9999", [30, 30]), ("0", [1, 2]), ("bad", [1, 2])]:
+            with self.subTest(header=header):
+                self.server.download_headers = {"Retry-After": header}
+                self.server.download_errors = [(503, "media_unavailable")] * 2
+                with patch.object(client_mod, "interruptible_sleep", new_callable=AsyncMock) as sleep:
+                    await self._run()
+                self.assertEqual([c.args[0] for c in sleep.await_args_list], waits)
+
     async def test_download_retry_limit_preserves_job(self):
         self.server.statuses = ["succeeded"]
         for status, code in [(429, "rate_limited"), (503, "media_unavailable")]:
@@ -1168,13 +1179,13 @@ class JobsLogTest(unittest.TestCase):
                 fh.write("{not json")  # 줄바꿈 없이 끊긴 기록
             t0 = time_now()
             self.assertTrue(jobs.find_open(d, "h", now=t0)["sent"])
-            self.assertIsNone(jobs.find_open(d, "h", now=t0 + 25 * 3600))
-            # 24시간은 마지막으로 보낸 시각부터 셉니다. 실행 안의 재전송이 끝난 시각도 포함하고, 창 끝에 다시 보낸 요청의 답을 잃어도 새 키를 만들지 않습니다
+            self.assertIsNone(jobs.find_open(d, "h", now=t0 + 7 * 24 * 3600 + 5))
+            # 7일은 마지막으로 보낸 시각부터 셉니다. 실행 안의 재전송이 끝난 시각도 포함하고, 창 끝에 다시 보낸 요청의 답을 잃어도 새 키를 만들지 않습니다
             with (d / "jobs.jsonl").open("a") as fh:
-                fh.write("\n" + json.dumps({"t": int(t0) + 23 * 3600, "event": "sent", "idempotency_key": "k1",
+                fh.write("\n" + json.dumps({"t": int(t0) + 6 * 24 * 3600, "event": "sent", "idempotency_key": "k1",
                                             "body_hash": "h"}) + "\n")
-            self.assertEqual(jobs.find_open(d, "h", now=t0 + 25 * 3600)["idempotency_key"], "k1")
-            self.assertIsNone(jobs.find_open(d, "h", now=t0 + 48 * 3600))
+            self.assertEqual(jobs.find_open(d, "h", now=t0 + 8 * 24 * 3600)["idempotency_key"], "k1")
+            self.assertIsNone(jobs.find_open(d, "h", now=t0 + 14 * 24 * 3600))
             jobs.record(d, "accepted", idempotency_key="k1", body_hash="h", job_id=JOB)
             self.assertEqual(jobs.find_open(d, "h", now=t0 + 6 * 24 * 3600)["job_id"], JOB)
             self.assertIsNone(jobs.find_open(d, "h", now=t0 + 8 * 24 * 3600))

@@ -57,7 +57,7 @@ Optional settings in `config.json`:
 ## Cost and safety
 
 - **Each new set of inputs to SeoulRoute Video creates a paid job.** Changing the prompt, an image, the seed or any setting counts as new inputs. `seed` is `fixed` by default; switching it to `randomize` creates a new paid job on every queue.
-- Running again with **unchanged** inputs does not pay twice. The node keeps a log in `ComfyUI/user/seoulroute/jobs.jsonl` (a hash of each request, never the prompt or images). If an earlier run with the same inputs finished within 7 days, the node downloads that result again. If it stopped (timeout, interrupt, network loss or a restart), the node continues the same job, or resends with the same idempotency key within 24 hours. To get a **new** video from the same prompt, change the seed.
+- Running again with **unchanged** inputs does not pay twice. The node keeps a log in `ComfyUI/user/seoulroute/jobs.jsonl` (a hash of each request, never the prompt or images). If an earlier run with the same inputs finished within 7 days, the node downloads that result again. If it stopped (timeout, interrupt, network loss or a restart), the node continues the same job, or resends with the same idempotency key within 7 days. To get a **new** video from the same prompt, change the seed.
 - If the log cannot be written, the node does not submit, because it could not resume the job after a dropped connection.
 - You can also put a `job_id` into **SeoulRoute Video (Fetch)** to get a result without paying again. Stopping a run never cancels an accepted job.
 - Results are kept on the server for 7 days.
