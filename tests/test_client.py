@@ -1159,9 +1159,12 @@ class JobsLogTest(unittest.TestCase):
             t0 = time_now()
             self.assertTrue(jobs.find_open(d, "h", now=t0)["sent"])
             self.assertIsNone(jobs.find_open(d, "h", now=t0 + 25 * 3600))
-            # 다시 보내도 24시간은 처음 보낸 시각부터 셉니다
-            jobs.record(d, "sent", idempotency_key="k1", body_hash="h")
-            self.assertIsNone(jobs.find_open(d, "h", now=t0 + 25 * 3600))
+            # 24시간은 마지막으로 보낸 시각부터 셉니다. 창 끝에 다시 보낸 요청의 답을 잃어도 새 키를 만들지 않습니다
+            with (d / "jobs.jsonl").open("a") as fh:
+                fh.write("\n" + json.dumps({"t": int(t0) + 23 * 3600, "event": "sent", "idempotency_key": "k1",
+                                            "body_hash": "h"}) + "\n")
+            self.assertEqual(jobs.find_open(d, "h", now=t0 + 25 * 3600)["idempotency_key"], "k1")
+            self.assertIsNone(jobs.find_open(d, "h", now=t0 + 48 * 3600))
             jobs.record(d, "accepted", idempotency_key="k1", body_hash="h", job_id=JOB)
             self.assertEqual(jobs.find_open(d, "h", now=t0 + 6 * 24 * 3600)["job_id"], JOB)
             self.assertIsNone(jobs.find_open(d, "h", now=t0 + 8 * 24 * 3600))

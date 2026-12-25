@@ -25,7 +25,7 @@ from pathlib import Path
 
 LOG_NAME = "jobs.jsonl"
 LOCK_NAME = "jobs.lock"
-# 보낸 키만 남은 기록(접수 불확실)은 서버가 멱등 키를 기억할 만한 24시간 안에서만, 처음 보낸 시각부터 셉니다.
+# 보낸 키만 남은 기록(접수 불확실)은 서버가 멱등 키를 기억할 만한 24시간 안에서만, 마지막으로 보낸 시각부터 셉니다.
 RESUME_WINDOW = 24 * 3600
 # 작업 ID를 아는 기록은 결과 보관 기간(7일) 동안, 작업 ID를 받은 시각부터 셉니다.
 RESUME_WINDOW_ACCEPTED = 7 * 24 * 3600
@@ -156,8 +156,7 @@ def find_open(directory: Path, digest: str, now: float | None = None) -> dict | 
                     continue
                 if event == "sent":
                     sent[key] += 1
-                    if not state["sent"]:
-                        state["sent"], state["t_sent"] = True, t
+                    state["sent"], state["t_sent"] = True, t
                 elif event == "rejected":
                     rejected[key] += 1
                     if line.get("code") == "media_upstream_rejected":
