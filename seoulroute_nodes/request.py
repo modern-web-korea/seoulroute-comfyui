@@ -109,7 +109,7 @@ def validate(model: str, *, duration: int, resolution: str, ratio: str | None,
 
 
 def build_body(model: str, prompt: str, *, duration: int, resolution: str, ratio: str | None,
-               seed: int | None, first_frame: str | None, references: list[str]) -> dict[str, Any]:
+               seed: int | None, first_frame: str | None, references: list[str], watermark: bool = False) -> dict[str, Any]:
     """공개 명세의 input+parameters 모양(MediaVideoRequest)입니다. 최상위 prompt도 필수입니다."""
     prompt = prompt.strip()
     if not prompt:
@@ -128,4 +128,6 @@ def build_body(model: str, prompt: str, *, duration: int, resolution: str, ratio
         params["ratio"] = ratio
     if seed is not None:
         params["seed"] = int(seed)
+    if watermark:
+        params["watermark"] = True  # 끄면 보내지 않습니다. 그때는 기관 설정을 따릅니다
     return {"model": model, "prompt": prompt, "metadata": {"input": inp, "parameters": params}}

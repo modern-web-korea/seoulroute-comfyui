@@ -13,7 +13,7 @@ from typing_extensions import override
 from comfy_api.latest import ComfyExtension, InputImpl, IO
 
 from .client import JOB_ID, SeoulRouteClient
-from .config import load_config, video_menu_settings
+from .config import MODEL_ID, load_config, video_menu_settings
 from .display import describe_model, describe_usage
 from .errors import SeoulRouteError
 from .flow import Hooks, find_previous, generate, wait_and_download
@@ -75,7 +75,8 @@ class SeoulRouteVideoGenerate(IO.ComfyNode):
         # 기존 선택지까지 여기서 받고 새 접수에만 현재 공개 조건을 적용합니다.
         _, extra = video_menu_settings()
         models, resolutions = video_menu(False, extra)
-        if model is not None and model not in models:
+        # 설정에서 뺀 모델도 이미 접수한 작업은 받아야 하므로 여기서는 형식만 봅니다
+        if model is not None and model not in models and not MODEL_ID.fullmatch(str(model)):
             return text("model_not_allowed")
         if resolution is not None and resolution not in resolutions:
             return text("invalid_media_input")
@@ -113,6 +114,9 @@ class SeoulRouteVideoGenerate(IO.ComfyNode):
                 IO.Image.Input("first_frame", optional=True, tooltip="i2v first frame, one image. 첫 장면 이미지 한 장"),
                 IO.Image.Input("reference_images", optional=True,
                                tooltip="r2v reference images (batch, up to 9). 참고 이미지(배치)"),
+                IO.Boolean.Input("watermark", default=False, optional=True,
+                                 tooltip="Ask for a visible AI watermark. Your organization's setting may add one even "
+                                         "when this is off. AI 생성 워터마크를 넣습니다. 꺼도 기관 설정에 따라 들어갈 수 있습니다."),
             ],
             outputs=[
                 IO.Video.Output(display_name="video"),
@@ -124,7 +128,8 @@ class SeoulRouteVideoGenerate(IO.ComfyNode):
 
     @classmethod
     async def execute(cls, model: str, prompt: str, duration: int, resolution: str, ratio: str, seed: int,
-                      timeout_minutes: int = 15, first_frame=None, reference_images=None) -> IO.NodeOutput:
+                      timeout_minutes: int = 15, first_frame=None, reference_images=None,
+                      watermark: bool = False) -> IO.NodeOutput:
         config = load_config()
         hooks = _hooks(cls.hidden.unique_id if cls.hidden else None)
 
@@ -151,12 +156,14 @@ class SeoulRouteVideoGenerate(IO.ComfyNode):
                 ratio_value = None  # 첫 장면 이미지의 비율을 따릅니다
             body = build_body(model, prompt, duration=duration, resolution=resolution, ratio=ratio_value, seed=seed,
                               first_frame=to_data_uri(first_png[0]) if first_png else None,
-                              references=[to_data_uri(b) for b in ref_png])
+                              references=[to_data_uri(b) for b in ref_png], watermark=watermark)
             # 같은 요청의 열린 기록이 있으면 이미 접수된 작업이므로 지금의 모델 조건으로 막지 않습니다
             if find_previous(client, body, config.config_dir) is None:
                 capability = None
                 if config.public_console:
                     check_public_selection(model, resolution, config.extra_models)
+                elif config.mode != "event" and model not in video_menu(False, config.extra_models)[0]:
+                    raise SeoulRouteError("model_not_allowed")
                 if config.mode == "event":
                     try:
                         catalog = await client.video_models()

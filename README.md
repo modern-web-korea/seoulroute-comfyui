@@ -61,11 +61,12 @@ Optional settings in `config.json`:
 - If the log cannot be written, the node does not submit, because it could not resume the job after a dropped connection.
 - You can also put a `job_id` into **SeoulRoute Video (Fetch)** to get a result without paying again. Stopping a run never cancels an accepted job.
 - Results are kept on the server for 7 days.
+- `watermark` is off by default. Turn it on to ask for a visible AI watermark. Your organization may add one even when it is off. If you publish realistic footage, you may have to label it as AI-generated yourself.
 - Requests go only to the configured API address, and redirects are never followed, so your key is not sent anywhere else. The key never appears in logs, errors or node outputs.
 
 ## Models
 
-The model list starts with `happyhorse-1.1-t2v`, `happyhorse-1.1-i2v` and `wan3.0-video`. What each key may use, and the allowed duration, resolution, ratio and images, is decided by the server; **SeoulRoute Usage & Models** shows them for event keys. Add another model ID with `"models"` in `config.json` when you are told it is available.
+With a console key the model list shows `happyhorse-1.1-t2v`, the video model on the public price list. With an event key or a custom API address it also shows `happyhorse-1.1-i2v` and `wan3.0-video`. The image-to-video example needs access to an i2v model. What each key may use, and the allowed duration, resolution, ratio and images, is decided by the server; **SeoulRoute Usage & Models** shows them for event keys. Add another model ID with `"models"` in `config.json` when you are told it is available.
 
 For console keys, the general model list does not confirm video access. Ask your organization administrator about video access and allowed models. Check your balance and usage in the console.
 

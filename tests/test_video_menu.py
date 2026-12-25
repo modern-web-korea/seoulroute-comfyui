@@ -11,7 +11,7 @@ sys.path.insert(0, str(ROOT))
 
 from seoulroute_nodes.config import video_menu_settings  # noqa: E402
 from seoulroute_nodes.errors import SeoulRouteError  # noqa: E402
-from seoulroute_nodes.request import check_public_selection, video_menu  # noqa: E402
+from seoulroute_nodes.request import build_body, check_public_selection, video_menu  # noqa: E402
 
 GENERAL = "sr_" + "a" * 16 + "_" + "B" * 43
 PUBLIC = "https://API.SeoulRoute.ai:443/"
@@ -58,3 +58,20 @@ class VideoMenuTests(unittest.TestCase):
             self.assertEqual(node["widgets_values"][2:4], [3, "720P"])
             if kind == "image":
                 self.assertIn("requires i2v access", node["title"])
+
+    def test_watermark_is_sent_only_when_requested(self):
+        make = lambda **kw: build_body(TEXT, "p", duration=3, resolution="720P", ratio="16:9", seed=0,
+                                       first_frame=None, references=[], **kw)
+        # 끈 상태의 본문은 이전 판과 같아야 이미 접수한 작업을 찾을 수 있습니다
+        self.assertNotIn("watermark", json.dumps(make()))
+        self.assertEqual(make(), make(watermark=False))
+        self.assertIs(make(watermark=True)["metadata"]["parameters"]["watermark"], True)
+
+    def test_uncertain_end_extends_resend_window(self):
+        from seoulroute_nodes import jobs
+        with tempfile.TemporaryDirectory() as tmp:
+            rows = [{"t": 1000, "event": "sent"}, {"t": 1600, "event": "uncertain"}]
+            Path(tmp, "jobs.jsonl").write_text("".join(
+                json.dumps({**r, "idempotency_key": "k", "body_hash": "h"}) + "\n" for r in rows), encoding="utf-8")
+            self.assertEqual(jobs.find_open(Path(tmp), "h", now=1300 + 24 * 3600)["idempotency_key"], "k")
+            self.assertIsNone(jobs.find_open(Path(tmp), "h", now=1601 + 24 * 3600))

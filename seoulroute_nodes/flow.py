@@ -145,7 +145,9 @@ async def generate(client: SeoulRouteClient, body: dict, *, log_dir: Path | None
                 body, key, interrupted=hooks.interrupted, previously_uncertain=sent_before,
                 on_retry=lambda n, code: hooks.progress(f"SeoulRoute: retrying submit ({n}, {code})"))
         except SeoulRouteError as err:
-            if err.code != "create_uncertain" and getattr(err, "server_code", None) in DEFINITE_SERVER_CODES:
+            if err.code == "create_uncertain":
+                await _record(directory, "uncertain", idempotency_key=key, body_hash=digest)
+            elif getattr(err, "server_code", None) in DEFINITE_SERVER_CODES:
                 await _record(directory, "rejected", idempotency_key=key, body_hash=digest, code=err.server_code)
             raise
         job_id = accepted["id"]

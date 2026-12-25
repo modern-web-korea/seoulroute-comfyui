@@ -157,6 +157,8 @@ def find_open(directory: Path, digest: str, now: float | None = None) -> dict | 
                 if event == "sent":
                     sent[key] += 1
                     state["sent"], state["t_sent"] = True, t
+                elif event == "uncertain" and state["sent"]:
+                    state["t_sent"] = t  # 한 실행 안에서 다시 보낸 요청까지 끝난 시각입니다
                 elif event == "rejected":
                     rejected[key] += 1
                     if line.get("code") == "media_upstream_rejected":

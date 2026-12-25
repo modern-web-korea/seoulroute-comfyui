@@ -587,7 +587,7 @@ class FlowTest(ServerCase):
                 await pending
             self.assertEqual(ctx.exception.code, "create_uncertain")
         self.assertEqual(len(self.server.requests), 5)
-        self.assertEqual(self._events(), ["reserved", "sent", "reserved", "sent", "rejected"])
+        self.assertEqual(self._events(), ["reserved", "sent", "reserved", "sent", "rejected", "uncertain"])
         again = await self._run()
         self.assertEqual(len({r["headers"]["idempotency-key"] for r in self.server.requests}), 1)
         self.assertTrue(again.resumed)
@@ -608,7 +608,7 @@ class FlowTest(ServerCase):
             with self.assertRaises(SeoulRouteError) as ctx:
                 await self._run()
             self.assertEqual(ctx.exception.code, code)
-        self.assertEqual(self._events(), ["reserved", "sent", "reserved", "sent", "rejected"])
+        self.assertEqual(self._events(), ["reserved", "sent", "uncertain", "reserved", "sent", "rejected"])
         self.assertFalse((await self._run()).resumed)
         keys = [r["headers"]["idempotency-key"] for r in self.server.requests]
         self.assertEqual(len(keys), 6)
@@ -825,6 +825,16 @@ class NodePreflightTest(ServerCase):
                     self.assertIn("접수하지 않았습니다", str(ctx.exception))
                     self.assertIn("No new job was submitted", str(ctx.exception))
                 self.assertEqual(self.server.requests, [])
+
+    async def test_model_removed_from_settings_reaches_execute(self):
+        node = self.nodes.SeoulRouteVideoGenerate
+        self.assertIs(node.validate_inputs("removed-model", "720P"), True)
+        self.assertIsInstance(node.validate_inputs("bad model\n", "720P"), str)
+        self.config = replace(self.config, mode="general")
+        with self.assertRaises(SeoulRouteError) as ctx:
+            await node.execute("removed-model", "a cat", 5, "720P", "16:9", 1)
+        self.assertEqual(ctx.exception.code, "model_not_allowed")
+        self.assertEqual(self.server.requests, [])
 
     async def test_resume_skips_catalog_even_when_unavailable(self):
         self.server.catalog_reply = 200, {"data": [{"id": self.body["model"]}]}
@@ -1159,7 +1169,7 @@ class JobsLogTest(unittest.TestCase):
             t0 = time_now()
             self.assertTrue(jobs.find_open(d, "h", now=t0)["sent"])
             self.assertIsNone(jobs.find_open(d, "h", now=t0 + 25 * 3600))
-            # 24시간은 마지막으로 보낸 시각부터 셉니다. 창 끝에 다시 보낸 요청의 답을 잃어도 새 키를 만들지 않습니다
+            # 24시간은 마지막으로 보낸 시각부터 셉니다. 실행 안의 재전송이 끝난 시각도 포함하고, 창 끝에 다시 보낸 요청의 답을 잃어도 새 키를 만들지 않습니다
             with (d / "jobs.jsonl").open("a") as fh:
                 fh.write("\n" + json.dumps({"t": int(t0) + 23 * 3600, "event": "sent", "idempotency_key": "k1",
                                             "body_hash": "h"}) + "\n")
