@@ -33,8 +33,8 @@ MESSAGES: dict[str, tuple[str, str]] = {
         "The server could not process the file. Contact support with the job ID first. To start a new paid job, change the seed in SeoulRoute Video.",
     ),
     "result_expired": (
-        "결과를 받을 수 있는 기간이 지났습니다. 새 영상은 비용이 들 수 있습니다.",
-        "The result has expired. Generating a new video may incur a charge.",
+        "결과를 받을 수 있는 기간이 지났습니다. 새 유료 작업을 만들려면 SeoulRoute Video에서 seed를 바꾸세요.",
+        "The result has expired. To start a new paid job, change the seed in SeoulRoute Video.",
     ),
     "upstream_rejected": (
         "생성 서비스에서 요청을 거절했습니다. 입력 조건을 확인하고 문제가 계속되면 작업 ID를 운영자에게 알려 주세요.",
@@ -206,8 +206,8 @@ MESSAGES: dict[str, tuple[str, str]] = {
         "The video could not be made. Check the portal or console to see whether usage was recorded.",
     ),
     "job_outcome_unknown": (
-        "작업 결과를 확인하지 못했습니다. 사용액이 잡혔을 수 있습니다. 운영자에게 작업 ID를 알려 주세요.",
-        "The job outcome could not be confirmed and usage may have been recorded. Send the job ID to the operator.",
+        "작업 결과를 확인하지 못했습니다. 사용액이 잡혔을 수 있으니 운영자에게 작업 ID를 알려 주세요. 새 유료 작업을 만들려면 SeoulRoute Video에서 seed를 바꾸세요.",
+        "The job outcome is unknown and usage may have been recorded. Contact support with the job ID. To start a new paid job, change the seed in SeoulRoute Video.",
     ),
     "job_cancelled": (
         "취소된 작업이라 결과를 받을 수 없습니다. 새 유료 작업을 만들려면 SeoulRoute Video에서 seed를 바꾸세요.",

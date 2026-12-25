@@ -11,6 +11,7 @@ import os
 import sys
 import tempfile
 import unittest
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -181,7 +182,8 @@ class ClientTest(ServerCase):
         from unittest.mock import AsyncMock
         from seoulroute_nodes.flow import Hooks, generate
         for code, expected in [("result_expired", "result_expired"), ("storage_failed", "storage_failed"),
-                               ("unknown", "job_outcome_unknown"), (None, "job_outcome_unknown")]:
+                               ("outcome_unknown", "job_outcome_unknown"), ("unknown", "job_outcome_unknown"),
+                               (None, "job_outcome_unknown")]:
             with self.subTest(code=code), tempfile.TemporaryDirectory() as tmp:
                 self.server.requests.clear()
                 self.client.wait = AsyncMock(return_value={"status": "failed", "error_code": code})
@@ -190,6 +192,7 @@ class ClientTest(ServerCase):
                         await generate(self.client, self.body, log_dir=Path(tmp), timeout=2,
                                        dest=Path(tmp) / "test.mp4", hooks=Hooks())
                     self.assertEqual(ctx.exception.code, expected)
+                    self.assertIn("seed", str(ctx.exception))
                 self.assertEqual(len(self.server.requests), 1)
 
     def test_provisional_and_unavailable_usage(self):
@@ -531,36 +534,104 @@ class FlowTest(ServerCase):
         return await generate(self.client, self.body, log_dir=self.log, timeout=60,
                               dest=self.log / "out.mp4", hooks=Hooks(**kw))
 
+    def _events(self):
+        from seoulroute_nodes import jobs
+        return [json.loads(line)["event"] for line in (self.log / jobs.LOG_NAME).read_text().splitlines()]
+
+    @asynccontextmanager
+    async def _rejected_with_pending(self, status=429, code="media_queue_full", replies=None):
+        """첫 거절이 기록될 때까지 두 번째 응답을 보류합니다. 세 번째 요청부터는 바로 답합니다."""
+        self.client = SeoulRouteClient(replace(self.config, api_key=GENERAL_KEY, mode="general"), self.session)
+        self.server.requests.clear()
+        self.server.create_replies = [(status, {"error": {"code": code}}), *(replies or [(202, None)])]
+        first, second, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def before_reply(_status):
+            if len(self.server.requests) == 1:
+                first.set()
+                await asyncio.wait_for(second.wait(), 5)
+            elif len(self.server.requests) == 2:
+                second.set()
+                await asyncio.wait_for(release.wait(), 5)
+
+        self.server.before_reply = before_reply
+        one = asyncio.create_task(self._run())
+        await asyncio.wait_for(first.wait(), 5)
+        two = asyncio.create_task(self._run())
+        try:
+            with self.assertRaises(SeoulRouteError) as ctx:
+                await one
+            self.assertEqual(ctx.exception.code, code)
+            self.assertEqual(self._events(), ["reserved", "sent", "reserved", "sent", "rejected"])
+            yield two, release
+        finally:
+            release.set()
+            self.server.before_reply = None
+            await asyncio.gather(two, return_exceptions=True)
+
+    async def test_pending_submit_cancelled_after_other_rejection(self):
+        async with self._rejected_with_pending() as (pending, _):
+            pending.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await pending
+        self.assertEqual(self._events(), ["reserved", "sent", "reserved", "sent", "rejected"])
+        again = await self._run()
+        self.assertEqual(len(self.server.requests), 3)
+        self.assertEqual(len({r["headers"]["idempotency-key"] for r in self.server.requests}), 1)
+        self.assertTrue(again.resumed)
+
+    async def test_pending_submit_uncertain_after_other_rejection(self):
+        async with self._rejected_with_pending(replies=[(500, None)] * 4) as (pending, release):
+            release.set()
+            with self.assertRaises(SeoulRouteError) as ctx:
+                await pending
+            self.assertEqual(ctx.exception.code, "create_uncertain")
+        self.assertEqual(len(self.server.requests), 5)
+        self.assertEqual(self._events(), ["reserved", "sent", "reserved", "sent", "rejected"])
+        again = await self._run()
+        self.assertEqual(len({r["headers"]["idempotency-key"] for r in self.server.requests}), 1)
+        self.assertTrue(again.resumed)
+
+    async def test_pending_submit_third_run_before_acceptance(self):
+        async with self._rejected_with_pending() as (pending, release):
+            third = await self._run()
+            self.assertFalse(pending.done())
+            release.set()
+            self.assertEqual((await pending).job_id, third.job_id)
+        self.assertEqual(len(self.server.requests), 3)
+        self.assertEqual(len({r["headers"]["idempotency-key"] for r in self.server.requests}), 1)
+        self.assertTrue(third.resumed)
+
+    async def test_pending_submit_exhausted_key_after_uncertain_run(self):
+        self.server.create_replies = [(503, None)] * 4 + [(502, {"error": {"code": "media_upstream_rejected"}})]
+        for code in ("create_uncertain", "media_upstream_rejected"):
+            with self.assertRaises(SeoulRouteError) as ctx:
+                await self._run()
+            self.assertEqual(ctx.exception.code, code)
+        self.assertEqual(self._events(), ["reserved", "sent", "reserved", "sent", "rejected"])
+        self.assertFalse((await self._run()).resumed)
+        keys = [r["headers"]["idempotency-key"] for r in self.server.requests]
+        self.assertEqual(len(keys), 6)
+        self.assertEqual(len(set(keys[:5])), 1)
+        self.assertNotEqual(keys[4], keys[5])
+
+    async def test_pending_submit_timeout_retries_count_once(self):
+        replies = [SeoulRouteError("timeout"), (500, None, None), (202, {"id": JOB}, None)]
+        with patch.object(self.client, "_json", side_effect=replies) as send:
+            with patch.object(self.client, "wait", return_value={"status": "succeeded", "asset_ids": [ASSET]}):
+                await self._run()
+        self.assertEqual(send.await_count, 3)
+        self.assertEqual(len({c.kwargs["headers"]["idempotency-key"] for c in send.await_args_list}), 1)
+        self.assertEqual(self._events(), ["reserved", "sent", "accepted", "downloaded"])
+
     async def test_concurrent_rejection_then_acceptance_resumes_without_post(self):
         from seoulroute_nodes import jobs
-        self.client = SeoulRouteClient(replace(self.config, api_key=GENERAL_KEY, mode="general"), self.session)
         for status, code in [(429, "media_queue_full"), (503, "media_intake_paused")]:
             with self.subTest(code=code):
                 self.log = Path(self.tmp.name) / code
-                self.server.requests.clear()
-                self.server.create_replies = [(status, {"error": {"code": code}}), (202, None)]
-                first, second, rejected = asyncio.Event(), asyncio.Event(), asyncio.Event()
-
-                # 두 요청이 모두 도착한 뒤 거절을 기록하고 나서 202를 보냅니다.
-                async def before_reply(reply_status):
-                    if reply_status == status:
-                        first.set()
-                        await asyncio.wait_for(second.wait(), 5)
-                    else:
-                        second.set()
-                        await asyncio.wait_for(rejected.wait(), 5)
-
-                self.server.before_reply = before_reply
-                one = asyncio.create_task(self._run())
-                await asyncio.wait_for(first.wait(), 5)
-                two = asyncio.create_task(self._run())
-                try:
-                    with self.assertRaises(SeoulRouteError) as ctx:
-                        await one
-                finally:
-                    rejected.set()
-                    accepted = await two
-                self.assertEqual(ctx.exception.code, code)
+                async with self._rejected_with_pending(status, code) as (pending, release):
+                    release.set()
+                    accepted = await pending
                 self.assertEqual(accepted.job_id, JOB)
                 again = await self._run()
                 rows = [json.loads(line) for line in (self.log / jobs.LOG_NAME).read_text().splitlines()]
@@ -1290,6 +1361,39 @@ class CopilotReviewTest(ServerCase):
 
 
 class JobsPerKeyTest(unittest.TestCase):
+    def test_pending_submit_counts_per_key(self):
+        from seoulroute_nodes import jobs
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+
+            def log(key, event, **fields):
+                jobs.record(d, event, idempotency_key=key, body_hash="h", **fields)
+
+            log("single", "sent")
+            log("single", "rejected", code="media_queue_full")
+            self.assertIsNone(jobs.find_open(d, "h"))
+            log("pair", "sent")
+            log("pair", "sent")
+            log("pair", "rejected", code="media_queue_full")
+            log("other", "sent")
+            log("other", "rejected", code="media_intake_paused")
+            state = jobs.find_open(d, "h")
+            self.assertIsNotNone(state)
+            self.assertEqual(state["idempotency_key"], "pair")
+            self.assertIsNone(jobs.find_open(d, "h", now=state["t_sent"] + jobs.RESUME_WINDOW + 1))
+            log("pair", "rejected", code="rate_limited")
+            self.assertIsNone(jobs.find_open(d, "h"))
+
+    def test_pending_submit_exhaustion_preserves_known_job(self):
+        from seoulroute_nodes import jobs
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            fields = dict(idempotency_key="same", body_hash="h")
+            jobs.record(d, "sent", **fields)
+            jobs.record(d, "accepted", job_id=JOB, **fields)
+            jobs.record(d, "rejected", code="media_upstream_rejected", **fields)
+            self.assertEqual(jobs.find_open(d, "h")["job_id"], JOB)
+
     def test_late_job_id_reopens_rejection_but_not_failure(self):
         from seoulroute_nodes import jobs
         for event in ("accepted", "downloaded"):

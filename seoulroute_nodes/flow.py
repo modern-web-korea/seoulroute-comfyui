@@ -13,8 +13,8 @@ from . import jobs
 from .client import SeoulRouteClient
 from .errors import SeoulRouteError
 
-# 접수 전에 확정된 거절입니다. 서버가 보낸 원래 오류 코드가 이 목록에 있을 때만 기록을 닫고,
-# 같은 입력이면 새 키로 접수합니다. HTTP 상태로 추정한 코드로는 닫지 않습니다.
+# 서버가 보낸 원래 오류 코드가 이 목록에 있을 때만 거절로 기록합니다.
+# 같은 키로 보낸 다른 실행까지 확인해야 기록을 닫을 수 있습니다(jobs.find_open).
 DEFINITE_SERVER_CODES = {
     "media_queue_full", "media_intake_paused", "event_not_started",
     "unauthenticated", "event_key_inactive", "forbidden", "event_closed", "model_not_allowed", "event_key_on_hold",
@@ -131,7 +131,7 @@ async def generate(client: SeoulRouteClient, body: dict, *, log_dir: Path | None
         sent_before = bool(previous and previous.get("sent"))
         key = previous["idempotency_key"] if previous else f"comfyui:{uuid.uuid4()}"
         if job_id is None:
-            # 보내기 전에 키를 남깁니다. 남기지 못하면 접수하지 않습니다
+            # create 안의 재전송은 같은 접수이므로 실행마다 sent를 한 번만 남깁니다.
             if not jobs.record(directory, "reserved", idempotency_key=key, body_hash=digest, model=model) or \
                     not jobs.record(directory, "sent", idempotency_key=key, body_hash=digest):
                 raise SeoulRouteError("job_log_unwritable")
