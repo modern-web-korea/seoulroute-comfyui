@@ -38,7 +38,7 @@ CREATE_ATTEMPTS = 4
 RETRY_BACKOFF = (2, 5, 10)
 RETRY_AFTER_MAX = 30
 POLL_FAILURES_MAX = 6  # 상태 조회가 연달아 이만큼 실패하면 마지막 오류를 알립니다
-USER_AGENT = "seoulroute-comfyui/0.1.0"
+USER_AGENT = "seoulroute-comfyui/0.2.0"
 
 STATUSES = {"submitting", "reconciling", "queued", "running", "succeeded", "failed", "cancelled"}
 FINISHED = {"succeeded", "failed", "cancelled"}
