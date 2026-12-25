@@ -24,20 +24,24 @@ def _strings(value: Any) -> list[str] | None:
         return None
     return [v for v in value if isinstance(v, str) and _SAFE.fullmatch(v)]
 
-# 기본 목록은 공개 API의 input+parameters 형식으로 지금 접수할 수 있는 모델입니다.
-# r2v는 공개 API에서 닫혀 있어 열린 뒤 config.json의 models로 더합니다. 판매 범위는 가격표 확정 뒤 다시 맞춥니다.
-BUILTIN_MODELS = ("happyhorse-1.1-t2v", "happyhorse-1.1-i2v", "wan3.0-video")
-RESOLUTIONS = ("480P", "720P", "1080P")
+# 공개 가격표의 영상 조건입니다. 행사 및 별도 서버의 허용 목록은 달라질 수 있습니다.
+PUBLIC_MODELS = ("happyhorse-1.1-t2v",)
+PUBLIC_RESOLUTIONS = ("720P", "1080P")
+OTHER_MODELS = ("happyhorse-1.1-i2v", "wan3.0-video")
 RATIOS = ("auto", "16:9", "9:16", "1:1", "4:3", "3:4", "4:5", "5:4", "21:9", "9:21")
 MAX_PROMPT = 8000
 
 
-def model_list(extra: tuple[str, ...] = ()) -> list[str]:
-    seen: list[str] = []
-    for m in (*BUILTIN_MODELS, *extra):
-        if m not in seen:
-            seen.append(m)
-    return seen
+def video_menu(public: bool, extra: tuple[str, ...]) -> tuple[list[str], list[str]]:
+    models = PUBLIC_MODELS if public else PUBLIC_MODELS + OTHER_MODELS
+    resolutions = PUBLIC_RESOLUTIONS if public else ("480P", *PUBLIC_RESOLUTIONS)
+    return list(dict.fromkeys((*models, *extra))), list(resolutions)
+
+
+def check_public_selection(model: str, resolution: str, extra: tuple[str, ...]) -> None:
+    models, resolutions = video_menu(True, extra)
+    if model not in models or resolution not in resolutions:
+        raise SeoulRouteError("video_not_listed")
 
 
 def _expected_input(model: str) -> str | None:
@@ -105,7 +109,7 @@ def validate(model: str, *, duration: int, resolution: str, ratio: str | None,
 
 
 def build_body(model: str, prompt: str, *, duration: int, resolution: str, ratio: str | None,
-               seed: int | None, first_frame: str | None, references: list[str]) -> dict[str, Any]:
+               seed: int | None, first_frame: str | None, references: list[str], watermark: bool = False) -> dict[str, Any]:
     """공개 명세의 input+parameters 모양(MediaVideoRequest)입니다. 최상위 prompt도 필수입니다."""
     prompt = prompt.strip()
     if not prompt:
@@ -124,4 +128,6 @@ def build_body(model: str, prompt: str, *, duration: int, resolution: str, ratio
         params["ratio"] = ratio
     if seed is not None:
         params["seed"] = int(seed)
+    if watermark:
+        params["watermark"] = True  # 끄면 보내지 않습니다. 그때는 기관 설정을 따릅니다
     return {"model": model, "prompt": prompt, "metadata": {"input": inp, "parameters": params}}

@@ -13,13 +13,13 @@ from typing_extensions import override
 from comfy_api.latest import ComfyExtension, InputImpl, IO
 
 from .client import JOB_ID, SeoulRouteClient
-from .config import extra_models_from_file, load_config
+from .config import MODEL_ID, load_config, video_menu_settings
 from .display import describe_model, describe_usage
 from .errors import SeoulRouteError
 from .flow import Hooks, find_previous, generate, wait_and_download
 from .images import encode_png, tensor_to_pils, to_data_uri
 from .messages import text
-from .request import RATIOS, RESOLUTIONS, build_body, model_list, validate
+from .request import RATIOS, build_body, check_public_selection, validate, video_menu
 
 CATEGORY = "SeoulRoute/video"
 MAX_REFERENCES = 9
@@ -70,8 +70,22 @@ def _batch_size(images) -> int:
 
 class SeoulRouteVideoGenerate(IO.ComfyNode):
     @classmethod
+    def validate_inputs(cls, model=None, resolution=None) -> bool | str:
+        # 예전 워크플로우도 실행 단계에서 이미 접수한 작업을 찾을 수 있어야 합니다.
+        # 기존 선택지까지 여기서 받고 새 접수에만 현재 공개 조건을 적용합니다.
+        _, extra = video_menu_settings()
+        models, resolutions = video_menu(False, extra)
+        # 설정에서 뺀 모델도 이미 접수한 작업은 받아야 하므로 여기서는 형식만 봅니다
+        if model is not None and model not in models and not MODEL_ID.fullmatch(str(model)):
+            return text("model_not_allowed")
+        if resolution is not None and resolution not in resolutions:
+            return text("invalid_media_input")
+        return True
+
+    @classmethod
     def define_schema(cls) -> IO.Schema:
-        models = model_list(extra_models_from_file())
+        public, extra = video_menu_settings()
+        models, resolutions = video_menu(public, extra)
         return IO.Schema(
             node_id="SeoulRoute_VideoGenerate",
             display_name="SeoulRoute Video",
@@ -83,10 +97,13 @@ class SeoulRouteVideoGenerate(IO.ComfyNode):
             ),
             inputs=[
                 IO.Combo.Input("model", options=models, default=models[0],
-                               tooltip="t2v: text only, i2v: connect first_frame, r2v: connect reference_images"),
+                               tooltip=("콘솔 키는 영상 권한이 필요합니다. t2v는 글만 입력하세요. "
+                                        "Console keys need video access. Use text only for t2v." if public else
+                                        "t2v: text only, i2v: connect first_frame, r2v: connect reference_images")),
                 IO.String.Input("prompt", multiline=True, default=""),
-                IO.Int.Input("duration", default=5, min=1, max=60, step=1, tooltip="Seconds. 길이(초)"),
-                IO.Combo.Input("resolution", options=list(RESOLUTIONS), default="720P"),
+                IO.Int.Input("duration", default=3 if public else 5, min=1, max=60, step=1,
+                             tooltip="Seconds. Check the allowed range for your key. 키에 허용된 길이(초)를 확인하세요."),
+                IO.Combo.Input("resolution", options=resolutions, default="720P"),
                 IO.Combo.Input("ratio", options=list(RATIOS), default="16:9",
                                tooltip="auto: let the model decide (use with first_frame)"),
                 IO.Int.Input("seed", default=0, min=0, max=2147483647,
@@ -97,6 +114,9 @@ class SeoulRouteVideoGenerate(IO.ComfyNode):
                 IO.Image.Input("first_frame", optional=True, tooltip="i2v first frame, one image. 첫 장면 이미지 한 장"),
                 IO.Image.Input("reference_images", optional=True,
                                tooltip="r2v reference images (batch, up to 9). 참고 이미지(배치)"),
+                IO.Boolean.Input("watermark", default=False, optional=True,
+                                 tooltip="Ask for a visible AI watermark. Your organization's setting may add one even "
+                                         "when this is off. AI 생성 워터마크를 넣습니다. 꺼도 기관 설정에 따라 들어갈 수 있습니다."),
             ],
             outputs=[
                 IO.Video.Output(display_name="video"),
@@ -108,7 +128,8 @@ class SeoulRouteVideoGenerate(IO.ComfyNode):
 
     @classmethod
     async def execute(cls, model: str, prompt: str, duration: int, resolution: str, ratio: str, seed: int,
-                      timeout_minutes: int = 15, first_frame=None, reference_images=None) -> IO.NodeOutput:
+                      timeout_minutes: int = 15, first_frame=None, reference_images=None,
+                      watermark: bool = False) -> IO.NodeOutput:
         config = load_config()
         hooks = _hooks(cls.hidden.unique_id if cls.hidden else None)
 
@@ -123,14 +144,6 @@ class SeoulRouteVideoGenerate(IO.ComfyNode):
 
         async with aiohttp.ClientSession() as session:
             client = SeoulRouteClient(config, session)
-            capability = None
-            try:
-                for m in await client.video_models():
-                    if m.get("id") == model:
-                        capability = m
-            except SeoulRouteError:
-                # 조건을 못 받으면 서버 검사에 맡깁니다. 서버는 접수할 때 판본 조건을 다시 검사합니다
-                capability = None
             # 본문은 노드 입력과 설정만으로 정해집니다. 모델 조건 조회가 성공했는지에 따라 본문이 바뀌면
             # 다시 실행할 때 앞 접수를 찾지 못하기 때문입니다. 모델 조건은 아래 검사에만 씁니다.
             def encode_all(images) -> list[bytes]:
@@ -143,9 +156,24 @@ class SeoulRouteVideoGenerate(IO.ComfyNode):
                 ratio_value = None  # 첫 장면 이미지의 비율을 따릅니다
             body = build_body(model, prompt, duration=duration, resolution=resolution, ratio=ratio_value, seed=seed,
                               first_frame=to_data_uri(first_png[0]) if first_png else None,
-                              references=[to_data_uri(b) for b in ref_png])
+                              references=[to_data_uri(b) for b in ref_png], watermark=watermark)
             # 같은 요청의 열린 기록이 있으면 이미 접수된 작업이므로 지금의 모델 조건으로 막지 않습니다
             if find_previous(client, body, config.config_dir) is None:
+                capability = None
+                if config.public_console:
+                    check_public_selection(model, resolution, config.extra_models)
+                elif config.mode != "event" and model not in video_menu(False, config.extra_models)[0]:
+                    raise SeoulRouteError("model_not_allowed")
+                if config.mode == "event":
+                    try:
+                        catalog = await client.video_models()
+                    except SeoulRouteError as err:
+                        raise SeoulRouteError(err.code, status=err.status, detail=text("catalog_not_submitted")) from err
+                    if not catalog:
+                        raise SeoulRouteError("configuration_pending", detail=text("catalog_not_submitted"))
+                    capability = next((m for m in catalog if m["id"] == model), None)
+                    if capability is None:
+                        raise SeoulRouteError("model_not_allowed")
                 validate(model, duration=duration, resolution=resolution, ratio=ratio_value,
                          first_frame=len(first_png), references=len(ref_png),
                          image_bytes=[len(b) for b in first_png + ref_png], capability=capability)
@@ -200,8 +228,8 @@ class SeoulRouteAccount(IO.ComfyNode):
             display_name="SeoulRoute Usage & Models",
             category=CATEGORY,
             description=(
-                "Show the remaining limit (event key) and the video models this key can use. Free. "
-                "남은 한도(행사 키)와 쓸 수 있는 모델을 보여 줍니다. 비용이 들지 않습니다."
+                "Connect info to Preview as Text. Shows event limits and video models, or general models for console keys. Free. "
+                "행사 키의 남은 한도와 영상 모델 또는 콘솔 키의 일반 모델 목록을 확인합니다. info를 Preview as Text에 연결하세요."
             ),
             inputs=[IO.Int.Input("refresh", default=0, min=0, max=1000000,
                                  control_after_generate=IO.ControlAfterGenerate.increment)],
@@ -219,7 +247,9 @@ class SeoulRouteAccount(IO.ComfyNode):
                 lines.extend(describe_usage(await client.event_usage()))
                 lines.extend(describe_model(m) for m in await client.video_models())
             else:
+                models = await client.general_models()
                 lines.append(text("usage_general_key"))
+                lines.append("GET /v1/models: " + (", ".join(models) or "—"))
         out = "\n".join(lines).replace(config.api_key, "<redacted>")
         return IO.NodeOutput(out, ui={"text": (out,)})
 

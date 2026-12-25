@@ -5,4 +5,6 @@ API 키는 SEOULROUTE_API_KEY 환경 변수나 ComfyUI/user/seoulroute/config.js
 
 from .seoulroute_nodes.nodes import comfy_entrypoint
 
-__all__ = ["comfy_entrypoint"]
+WEB_DIRECTORY = "./web"
+
+__all__ = ["comfy_entrypoint", "WEB_DIRECTORY"]
