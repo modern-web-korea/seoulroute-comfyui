@@ -44,6 +44,7 @@
     {
       "id": 1,
       "type": "SeoulRoute_VideoGenerate",
+      "title": "SeoulRoute i2v | 이미지 입력 권한 필요 (requires i2v access)",
       "pos": [
         420,
         120
@@ -94,7 +95,7 @@
       "widgets_values": [
         "happyhorse-1.1-i2v",
         "The camera slowly pushes in while leaves move in the wind.",
-        5,
+        3,
         "720P",
         "auto",
         0,

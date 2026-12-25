@@ -25,6 +25,7 @@ EVENT_KEY = re.compile(r"^[A-Za-z0-9_-]{43}$")
 GENERAL_KEY = re.compile(r"^(?:sr|kh)_[a-z0-9]{16}_[A-Za-z0-9_-]{43}$")
 
 DEFAULT_EVENT_GATEWAY = "https://gateway.seoulroute.ai"
+PUBLIC_API_ORIGIN = "https://api.seoulroute.ai"
 DEFAULT_MAX_IMAGE_MB = 10
 SERVER_MAX_IMAGE_MB = 20
 LOOPBACK = {"localhost", "127.0.0.1", "[::1]", "::1"}
@@ -38,6 +39,10 @@ class Config:
     max_image_bytes: int
     extra_models: tuple[str, ...] = ()
     config_dir: Path | None = None
+
+    @property
+    def public_console(self) -> bool:
+        return self.mode == "general" and self.api_origin == PUBLIC_API_ORIGIN
 
 
 def key_mode(api_key: str) -> str | None:
@@ -160,10 +165,14 @@ def load_config(env: dict[str, str] | None = None) -> Config:
     )
 
 
-def extra_models_from_file() -> tuple[str, ...]:
-    """노드 정의를 만들 때 모델 목록에 더할 값입니다. 키가 없어도 읽습니다."""
+def video_menu_settings() -> tuple[bool, tuple[str, ...]]:
+    """스키마에는 기본 목록 선택과 추가 모델명만 넘깁니다. 네트워크 요청은 하지 않습니다."""
     try:
-        values = _read_file(config_dir())
+        config = load_config()
     except SeoulRouteError:
-        return ()
-    return valid_models(values.get("models"))
+        # 설정 전에는 공개 가격표의 기본 선택지만 보여 줍니다.
+        try:
+            return True, valid_models(_read_file(config_dir()).get("models"))
+        except SeoulRouteError:
+            return True, ()
+    return config.public_console, config.extra_models
