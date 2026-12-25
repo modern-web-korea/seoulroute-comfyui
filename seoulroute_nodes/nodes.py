@@ -13,13 +13,13 @@ from typing_extensions import override
 from comfy_api.latest import ComfyExtension, InputImpl, IO
 
 from .client import JOB_ID, SeoulRouteClient
-from .config import extra_models_from_file, load_config
+from .config import load_config, video_menu_settings
 from .display import describe_model, describe_usage
 from .errors import SeoulRouteError
 from .flow import Hooks, find_previous, generate, wait_and_download
 from .images import encode_png, tensor_to_pils, to_data_uri
 from .messages import text
-from .request import RATIOS, RESOLUTIONS, build_body, model_list, validate
+from .request import RATIOS, build_body, check_public_selection, validate, video_menu
 
 CATEGORY = "SeoulRoute/video"
 MAX_REFERENCES = 9
@@ -70,8 +70,21 @@ def _batch_size(images) -> int:
 
 class SeoulRouteVideoGenerate(IO.ComfyNode):
     @classmethod
+    def validate_inputs(cls, model=None, resolution=None) -> bool | str:
+        # 예전 워크플로우도 실행 단계에서 이미 접수한 작업을 찾을 수 있어야 합니다.
+        # 기존 선택지까지 여기서 받고 새 접수에만 현재 공개 조건을 적용합니다.
+        _, extra = video_menu_settings()
+        models, resolutions = video_menu(False, extra)
+        if model is not None and model not in models:
+            return text("model_not_allowed")
+        if resolution is not None and resolution not in resolutions:
+            return text("invalid_media_input")
+        return True
+
+    @classmethod
     def define_schema(cls) -> IO.Schema:
-        models = model_list(extra_models_from_file())
+        public, extra = video_menu_settings()
+        models, resolutions = video_menu(public, extra)
         return IO.Schema(
             node_id="SeoulRoute_VideoGenerate",
             display_name="SeoulRoute Video",
@@ -83,10 +96,13 @@ class SeoulRouteVideoGenerate(IO.ComfyNode):
             ),
             inputs=[
                 IO.Combo.Input("model", options=models, default=models[0],
-                               tooltip="t2v: text only, i2v: connect first_frame, r2v: connect reference_images"),
+                               tooltip=("콘솔 키는 영상 권한이 필요합니다. t2v는 글만 입력하세요. "
+                                        "Console keys need video access. Use text only for t2v." if public else
+                                        "t2v: text only, i2v: connect first_frame, r2v: connect reference_images")),
                 IO.String.Input("prompt", multiline=True, default=""),
-                IO.Int.Input("duration", default=5, min=1, max=60, step=1, tooltip="Seconds. 길이(초)"),
-                IO.Combo.Input("resolution", options=list(RESOLUTIONS), default="720P"),
+                IO.Int.Input("duration", default=3 if public else 5, min=1, max=60, step=1,
+                             tooltip="Seconds. Check the allowed range for your key. 키에 허용된 길이(초)를 확인하세요."),
+                IO.Combo.Input("resolution", options=resolutions, default="720P"),
                 IO.Combo.Input("ratio", options=list(RATIOS), default="16:9",
                                tooltip="auto: let the model decide (use with first_frame)"),
                 IO.Int.Input("seed", default=0, min=0, max=2147483647,
@@ -139,6 +155,8 @@ class SeoulRouteVideoGenerate(IO.ComfyNode):
             # 같은 요청의 열린 기록이 있으면 이미 접수된 작업이므로 지금의 모델 조건으로 막지 않습니다
             if find_previous(client, body, config.config_dir) is None:
                 capability = None
+                if config.public_console:
+                    check_public_selection(model, resolution, config.extra_models)
                 if config.mode == "event":
                     try:
                         catalog = await client.video_models()

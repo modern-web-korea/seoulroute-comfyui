@@ -270,6 +270,10 @@ MESSAGES: dict[str, tuple[str, str]] = {
         "참고 이미지가 너무 많습니다. 모델이 받는 장수 안으로 줄여 주세요.",
         "Too many reference images. Reduce them to the number the model accepts.",
     ),
+    "video_not_listed": (
+        "공개 가격표의 영상 조건을 확인하세요. 기본값은 happyhorse-1.1-t2v, 720P 또는 1080P입니다. 기존 작업은 Fetch로 받을 수 있습니다.",
+        "Check the public video prices. Choose happyhorse-1.1-t2v at 720P or 1080P. Use Fetch for an existing job.",
+    ),
     "model_mismatch": (
         "모델과 입력이 맞지 않습니다. t2v는 이미지 없이, i2v는 first_frame, r2v는 reference_images를 연결해 주세요.",
         "The model and inputs do not match. Use t2v without images, i2v with first_frame and r2v with reference_images.",
